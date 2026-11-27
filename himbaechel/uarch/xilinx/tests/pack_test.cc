@@ -705,3 +705,60 @@ TEST_F(XilinxPackTest, carry_signal_carry_in_keeps_ax_from_di0)
     EXPECT_EQ(di0->driver.cell->constr_z, (0 << 4) | BEL_5LUT);
     EXPECT_EQ(feed_through_luts(ctx), 1);
 }
+
+TEST_F(XilinxPackTest, luts_sharing_inputs_pair_onto_one_site)
+{
+    // LUT3(a, b, c) and LUT2(a, b) read three nets between them: they share a site
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    NetInfo *a = ff_output(ctx, "a"), *b = ff_output(ctx, "b"), *c = ff_output(ctx, "c");
+    CellInfo *l3 = p.create_lut("l3", {a, b, c}, ctx->createNet(ctx->id("y3")), Property(0x96, 8));
+    CellInfo *l2 = p.create_lut("l2", {a, b}, ctx->createNet(ctx->id("y2")), Property(0x8, 4));
+    p.pack_luts();
+
+    p.pair_luts();
+
+    ASSERT_NE(l3->cluster, ClusterId());
+    EXPECT_EQ(l2->cluster, l3->cluster);
+    CellInfo *root = ctx->cells.at(l3->cluster).get();
+    CellInfo *half = root == l3 ? l2 : l3;
+    EXPECT_EQ(half->constr_z, BEL_5LUT - BEL_6LUT);
+    EXPECT_FALSE(half->constr_abs_z);
+    EXPECT_NE(half->getPort(id_O5), nullptr);
+    EXPECT_EQ(half->ports.count(id_O6), size_t(0));
+    EXPECT_NE(root->getPort(id_O6), nullptr);
+}
+
+TEST_F(XilinxPackTest, luts_needing_six_inputs_stay_apart)
+{
+    // LUT4(a, b, c, d) and LUT3(a, e, f) read six nets: no shared site
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    std::vector<NetInfo *> n;
+    for (const char *name : {"a", "b", "c", "d", "e", "f"})
+        n.push_back(ff_output(ctx, name));
+    CellInfo *l4 = p.create_lut("l4", {n[0], n[1], n[2], n[3]}, ctx->createNet(ctx->id("y4")), Property(0x6996, 16));
+    CellInfo *l3 = p.create_lut("l3", {n[0], n[4], n[5]}, ctx->createNet(ctx->id("y3")), Property(0x96, 8));
+    p.pack_luts();
+
+    p.pair_luts();
+
+    EXPECT_EQ(l4->cluster, ClusterId());
+    EXPECT_EQ(l3->cluster, ClusterId());
+}
+
+TEST_F(XilinxPackTest, lut_pairing_can_be_switched_off)
+{
+    ctx->args.options.insert(std::make_pair("lut-pairing", po::variable_value(std::string("off"), false)));
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    NetInfo *a = ff_output(ctx, "a"), *b = ff_output(ctx, "b");
+    CellInfo *l2a = p.create_lut("l2a", {a, b}, ctx->createNet(ctx->id("ya")), Property(0x8, 4));
+    CellInfo *l2b = p.create_lut("l2b", {a, b}, ctx->createNet(ctx->id("yb")), Property(0x6, 4));
+    p.pack_luts();
+
+    p.pair_luts();
+
+    EXPECT_EQ(l2a->cluster, ClusterId());
+    EXPECT_EQ(l2b->cluster, ClusterId());
+}

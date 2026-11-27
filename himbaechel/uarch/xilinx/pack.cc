@@ -364,6 +364,124 @@ void XilinxPacker::constrain_lut6_2_pairs(const std::vector<std::pair<IdString, 
     }
 }
 
+// Put two LUTs that together read at most five nets on the 6LUT and 5LUT of one
+// site before placement, as Vivado's LUT combining does. The placer accepts such
+// pairs, but its legaliser picks bels one cell at a time and rarely finds them;
+// in a design that needs most LUT sites the lost pairing is what makes it fail.
+// Only LUTs sharing at least one input are paired, the ones sharing most first,
+// so the pair stays local. fixup_placement() assigns the shared A1..A5 pins.
+void XilinxPacker::pair_luts()
+{
+    const auto &opts = ctx->args.options;
+    if (opts.count("lut-pairing")) {
+        const std::string mode = opts.at("lut-pairing").as<std::string>();
+        if (mode == "off")
+            return;
+        if (mode != "on")
+            log_error("-o lut-pairing takes on or off, not '%s'\n", mode.c_str());
+    }
+
+    struct Cand
+    {
+        CellInfo *cell;
+        std::vector<IdString> inputs; // sorted, unique
+    };
+    std::vector<Cand> cands;
+    dict<IdString, int> index_of;
+    const IdString pins[6] = {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6};
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        if (ci->type != id_SLICE_LUTX)
+            continue;
+        const bool clustered = ci->cluster != ClusterId() || !ci->constr_children.empty();
+        const bool placed_by_user = ci->attrs.count(id_BEL) || ci->bel != BelId();
+        const bool is_logic = ci->getPort(id_CLK) == nullptr && !ci->attrs.count(id_X_LUT_AS_SRL) &&
+                              !ci->attrs.count(id_X_LUT_AS_DRAM) && ci->ports.count(id_O6) &&
+                              !ci->ports.count(id_O5);
+        if (clustered || placed_by_user || !is_logic || ci->region != nullptr)
+            continue;
+        NetInfo *out = ci->getPort(id_O6);
+        if (out == nullptr || ci->getPort(id_A6) != nullptr)
+            continue;
+        pool<IdString> ins;
+        for (int j = 0; j < 5; j++) {
+            NetInfo *ni = ci->getPort(pins[j]);
+            if (ni != nullptr)
+                ins.insert(ni->name);
+        }
+        if (ins.empty())
+            continue;
+        Cand c;
+        c.cell = ci;
+        c.inputs.assign(ins.begin(), ins.end());
+        std::sort(c.inputs.begin(), c.inputs.end());
+        index_of[ci->name] = int(cands.size());
+        cands.push_back(std::move(c));
+    }
+
+    // Candidates by input net; a net with very many LUT loads says little about
+    // locality and would make the search quadratic.
+    const int max_net_fanout = 32;
+    dict<IdString, std::vector<int>> by_net;
+    for (int i = 0; i < int(cands.size()); i++)
+        for (IdString n : cands.at(i).inputs)
+            by_net[n].push_back(i);
+
+    std::vector<int> order(cands.size());
+    for (int i = 0; i < int(order.size()); i++)
+        order.at(i) = i;
+    std::stable_sort(order.begin(), order.end(),
+                     [&](int a, int b) { return cands.at(a).inputs.size() > cands.at(b).inputs.size(); });
+
+    std::vector<bool> taken(cands.size(), false);
+    std::vector<std::pair<IdString, IdString>> pairs;
+    for (int a : order) {
+        if (taken.at(a))
+            continue;
+        const auto &ia = cands.at(a).inputs;
+        int best = -1, best_shared = 0, best_union = 6;
+        for (IdString n : ia) {
+            auto &users = by_net.at(n);
+            if (int(users.size()) > max_net_fanout)
+                continue;
+            for (int b : users) {
+                if (b == a || taken.at(b))
+                    continue;
+                const auto &ib = cands.at(b).inputs;
+                std::vector<IdString> uni;
+                std::set_union(ia.begin(), ia.end(), ib.begin(), ib.end(), std::back_inserter(uni));
+                const int u = int(uni.size());
+                if (u > 5)
+                    continue;
+                const int shared = int(ia.size() + ib.size()) - u;
+                if (shared > best_shared || (shared == best_shared && u < best_union)) {
+                    best = b;
+                    best_shared = shared;
+                    best_union = u;
+                }
+            }
+        }
+        if (best < 0)
+            continue;
+        taken.at(a) = taken.at(best) = true;
+        // The 6LUT half keeps O6 and so its flip-flop (pack_lutffs pairs O6 only):
+        // prefer the LUT that drives one.
+        CellInfo *ca = cands.at(a).cell, *cb = cands.at(best).cell;
+        auto drives_ff = [&](CellInfo *lut) {
+            NetInfo *o = lut->getPort(id_O6);
+            for (auto &usr : o->users)
+                if (usr.cell->type == id_SLICE_FFX && usr.port == id_D)
+                    return true;
+            return false;
+        };
+        if (!drives_ff(ca) && drives_ff(cb))
+            std::swap(ca, cb);
+        pairs.emplace_back(ca->name, cb->name);
+    }
+    constrain_lut6_2_pairs(pairs);
+    log_info("Paired %d LUTs onto shared LUT sites.\n", int(pairs.size()));
+}
+
 void XilinxPacker::pack_ffs()
 {
     log_info("Packing flipflops..\n");
@@ -1797,6 +1915,7 @@ void XilinxImpl::pack()
     auto lut6_2_pairs = packer.split_lut6_2();
     packer.pack_luts();
     packer.constrain_lut6_2_pairs(lut6_2_pairs);
+    packer.pair_luts();
     packer.pack_dram();
     packer.pack_bram();
     packer.pack_dsps();

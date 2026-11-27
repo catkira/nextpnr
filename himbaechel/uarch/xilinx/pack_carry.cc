@@ -126,7 +126,7 @@ void XC7Packer::pack_carries()
     // Create chains from root MUXCYs
     pool<IdString> processed_muxcys;
     std::vector<CarryGroup> groups;
-    int muxcy_count = 0, xorcy_count = 0;
+    int muxcy_count = 0, xorcy_count = 0, trimmed_positions = 0;
     for (auto root : root_muxcys) {
         CarryGroup group;
 
@@ -203,11 +203,57 @@ void XC7Packer::pack_carries()
             }
         }
 
+        // Drop the padding at the end of the chain: positions above the last one whose
+        // sum (XORCY O) or carry-out (a MUXCY O load outside the chain) is used.  yosys
+        // pads every chain to a multiple of four with constant S/DI, and packing those
+        // would pin constant feed-through LUTs into LUT sites nothing reads.  The site's
+        // LUTs at dropped positions stay free for other logic: whatever their O6/O5
+        // drive into S/DI only reaches carry outputs above the last used one.
+        const int n = int(group.muxcys.size());
+        int last_used = -1;
+        for (int i = 0; i < n; i++) {
+            CellInfo *mx = group.muxcys.at(i), *xr = group.xorcys.at(i);
+            bool used = false;
+            NetInfo *xo = xr ? xr->getPort(id_O) : nullptr;
+            if (xo != nullptr && xo->users.entries() > 0)
+                used = true;
+            NetInfo *mo = mx->getPort(id_O);
+            if (mo != nullptr) {
+                for (auto &usr : mo->users) {
+                    const bool next_in_chain =
+                            i + 1 < n && usr.port == id_CI &&
+                            (usr.cell == group.muxcys.at(i + 1) || usr.cell == group.xorcys.at(i + 1));
+                    if (!next_in_chain)
+                        used = true;
+                }
+            }
+            if (used)
+                last_used = i;
+        }
+        if (last_used >= 0 && last_used < n - 1) {
+            for (int i = last_used + 1; i < n; i++) {
+                CellInfo *mx = group.muxcys.at(i), *xr = group.xorcys.at(i);
+                for (IdString port : {id_CI, id_S, id_DI, id_O})
+                    mx->disconnectPort(port);
+                packed_cells.insert(mx->name);
+                if (xr) {
+                    for (IdString port : {id_CI, id_LI, id_O})
+                        xr->disconnectPort(port);
+                    packed_cells.insert(xr->name);
+                }
+            }
+            trimmed_positions += n - 1 - last_used;
+            group.muxcys.resize(last_used + 1);
+            group.xorcys.resize(last_used + 1);
+        }
+
         groups.push_back(group);
     }
     flush_cells();
 
     log_info("   Grouped %d MUXCYs and %d XORCYs into %d chains.\n", muxcy_count, xorcy_count, int(root_muxcys.size()));
+    if (trimmed_positions > 0)
+        log_info("   Dropped %d unused carry positions at chain ends.\n", trimmed_positions);
 
     // N.B. LUT6 is not a valid type here, as CARRY requires dual outputs
     pool<IdString> lut_types{id_LUT1, id_LUT2, id_LUT3, id_LUT4, id_LUT5};

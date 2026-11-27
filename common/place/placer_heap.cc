@@ -2062,10 +2062,11 @@ class HeAPPlacer
                 if (cell.belStrength > STRENGTH_STRONG) {
                     continue;
                 }
+                const int area = p->cfg.get_cell_spread_area ? p->cfg.get_cell_spread_area(ctx, &cell) : 1;
                 if (cell.cluster != ClusterId() && is_cell_fixed(*ctx->getClusterRootCell(cell.cluster))) {
-                    fixed_occupancy.at(cell_loc.second.x).at(cell_loc.second.y).at(cell_index(cell))++;
+                    fixed_occupancy.at(cell_loc.second.x).at(cell_loc.second.y).at(cell_index(cell)) += area;
                 } else {
-                    occupancy.at(cell_loc.second.x).at(cell_loc.second.y).at(cell_index(cell))++;
+                    occupancy.at(cell_loc.second.x).at(cell_loc.second.y).at(cell_index(cell)) += area;
                 }
 
                 // Compute ultimate extent of each chain root
@@ -2307,6 +2308,13 @@ class HeAPPlacer
 
         std::vector<CellInfo *> cut_cells;
 
+        // A cell's weight in a cut: its chain's cells, times its spread area
+        int cut_weight(const CellInfo *cell)
+        {
+            const int chain = p->chain_size.count(cell->name) ? p->chain_size.at(cell->name) : 1;
+            return chain * (p->cfg.get_cell_spread_area ? p->cfg.get_cell_spread_area(ctx, cell) : 1);
+        }
+
         boost::optional<std::pair<int, int>> cut_region(SpreaderRegion &r, bool dir)
         {
             cut_cells.clear();
@@ -2318,7 +2326,7 @@ class HeAPPlacer
                 }
             }
             for (auto &cell : cut_cells) {
-                total_cells += p->chain_size.count(cell->name) ? p->chain_size.at(cell->name) : 1;
+                total_cells += cut_weight(cell);
             }
             std::sort(cut_cells.begin(), cut_cells.end(), [&](const CellInfo *a, const CellInfo *b) {
                 return dir ? (p->cell_locs.at(a->name).rawy < p->cell_locs.at(b->name).rawy)
@@ -2331,7 +2339,7 @@ class HeAPPlacer
             int pivot_cells = 0;
             int pivot = 0;
             for (auto &cell : cut_cells) {
-                pivot_cells += p->chain_size.count(cell->name) ? p->chain_size.at(cell->name) : 1;
+                pivot_cells += cut_weight(cell);
                 if (pivot_cells >= total_cells / 2)
                     break;
                 pivot++;
@@ -2403,11 +2411,9 @@ class HeAPPlacer
             std::vector<int> left_cells_v(buckets.size(), 0), right_cells_v(buckets.size(), 0);
             std::vector<int> left_bels_v(buckets.size(), 0), right_bels_v(r.bels);
             for (int i = 0; i <= pivot; i++)
-                left_cells_v.at(cell_index(*cut_cells.at(i))) +=
-                        p->chain_size.count(cut_cells.at(i)->name) ? p->chain_size.at(cut_cells.at(i)->name) : 1;
+                left_cells_v.at(cell_index(*cut_cells.at(i))) += cut_weight(cut_cells.at(i));
             for (int i = pivot + 1; i < int(cut_cells.size()); i++)
-                right_cells_v.at(cell_index(*cut_cells.at(i))) +=
-                        p->chain_size.count(cut_cells.at(i)->name) ? p->chain_size.at(cut_cells.at(i)->name) : 1;
+                right_cells_v.at(cell_index(*cut_cells.at(i))) += cut_weight(cut_cells.at(i));
 
             int best_tgt_cut = -1;
             double best_deltaU = std::numeric_limits<double>::max();
@@ -2473,14 +2479,14 @@ class HeAPPlacer
             };
             while (pivot > 0 && is_part_overutil(false)) {
                 auto &move_cell = cut_cells.at(pivot);
-                int size = p->chain_size.count(move_cell->name) ? p->chain_size.at(move_cell->name) : 1;
+                int size = cut_weight(move_cell);
                 left_cells_v.at(cell_index(*cut_cells.at(pivot))) -= size;
                 right_cells_v.at(cell_index(*cut_cells.at(pivot))) += size;
                 pivot--;
             }
             while (pivot < int(cut_cells.size()) - 1 && is_part_overutil(true)) {
                 auto &move_cell = cut_cells.at(pivot + 1);
-                int size = p->chain_size.count(move_cell->name) ? p->chain_size.at(move_cell->name) : 1;
+                int size = cut_weight(move_cell);
                 left_cells_v.at(cell_index(*cut_cells.at(pivot))) += size;
                 right_cells_v.at(cell_index(*cut_cells.at(pivot))) -= size;
                 pivot++;

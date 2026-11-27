@@ -90,6 +90,8 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("heap-ff-follow", po::value<std::string>(),
                            "HeAP legalises flip-flops after LUTs and carries, each next to the LUT or carry "
                            "driving it where it fits: on (default) or off");
+    specific.add_options()("heap-lut-area", po::value<std::string>(),
+                           "LUT bels a LUT alone on its site counts for in HeAP's spreader (default 2)");
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
@@ -1242,6 +1244,16 @@ void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
     if (beta_is_generic_default)
         cfg.beta = 0.5;
     cfg.placeAllAtOnce = true;
+    int lut_area = 2;
+    if (ctx->args.options.count("heap-lut-area"))
+        lut_area = std::stoi(ctx->args.options.at("heap-lut-area").as<std::string>());
+    if (lut_area > 1) {
+        // A LUT on its own takes its whole site (both the 6LUT and the 5LUT bel): the
+        // spreader counts it twice, so it sees the site use the legaliser will find
+        cfg.get_cell_spread_area = [lut_area](Context *, const CellInfo *ci) {
+            return (ci->type == id_SLICE_LUTX && ci->cluster == ClusterId()) ? lut_area : 1;
+        };
+    }
     std::string ff_follow_mode = "on";
     if (ctx->args.options.count("heap-ff-follow"))
         ff_follow_mode = ctx->args.options.at("heap-ff-follow").as<std::string>();

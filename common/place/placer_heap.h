@@ -101,6 +101,10 @@ struct PlacerHeapCfg
     // drives it, so its D input stays inside the slice). A bel that is taken or illegal is
     // skipped; when none is left the usual nearest-first search runs.
     std::function<void(Context *, const CellInfo *, std::vector<BelId> &)> get_preferred_bels;
+
+    // Optional: how many bels of its bucket a cell takes up as far as the spreader is
+    // concerned (default 1), e.g. 2 for a LUT that leaves no room on its site for another
+    std::function<int(Context *, const CellInfo *)> get_cell_spread_area;
 };
 
 extern bool placer_heap(Context *ctx, PlacerHeapCfg cfg);

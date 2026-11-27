@@ -1178,6 +1178,8 @@ class HeAPPlacer
             placed = false;
             bestBel = BelId();
             best_inp_len = std::numeric_limits<int>::max();
+            bestFreeBel = BelId();
+            best_free_inp_len = std::numeric_limits<int>::max();
 
             total_iters++;
             total_iters_noreset++;
@@ -1220,6 +1222,42 @@ class HeAPPlacer
                             return;
                         }
                     }
+                }
+            }
+
+            // A sparse bel type (block RAM, DSP: a few hundred bels in a handful of
+            // columns) is mostly missed by the random search below, which samples a
+            // few grid points per radius: near the end of a dense legalisation it
+            // finds only occupied bels and rips one up, and the evicted cell does the
+            // same, round after round. Scan all such bels for the nearest free legal
+            // one instead, and fall back to the search (and its rip-up) when there is
+            // none.
+            if (ci->cluster == ClusterId() && bel_count(ci->type) <= sparse_bel_limit) {
+                const auto &loc = p->cell_locs.at(ci->name);
+                BelId nearest;
+                int nearest_dist = std::numeric_limits<int>::max();
+                for (int x = 0; x < int(fb->size()); x++)
+                    for (int y = 0; y < int(fb->at(x).size()); y++)
+                        for (BelId bel : fb->at(x).at(y)) {
+                            const int dist = std::abs(x - loc.x) + std::abs(y - loc.y);
+                            if (dist >= nearest_dist || !ctx->checkBelAvail(bel) || !ci->testRegion(bel))
+                                continue;
+                            ctx->bindBel(bel, ci, STRENGTH_WEAK);
+                            const bool legal = ctx->isBelLocationValid(bel);
+                            ctx->unbindBel(bel);
+                            if (legal) {
+                                nearest = bel;
+                                nearest_dist = dist;
+                            }
+                        }
+                if (nearest != BelId()) {
+                    p->bind_ctrl_set(nearest, ci->name);
+                    ctx->bindBel(nearest, ci, STRENGTH_WEAK);
+                    Loc bel_loc = ctx->getBelLocation(nearest);
+                    p->cell_locs[ci->name].x = bel_loc.x;
+                    p->cell_locs[ci->name].y = bel_loc.y;
+                    placed = true;
+                    return;
                 }
             }
 
@@ -1279,6 +1317,12 @@ class HeAPPlacer
                 // If we have found at least one legal location; and made enough attempts; assume it's good enough and
                 // finish
                 if (iter_at_radius >= need_to_explore && bestBel != BelId()) {
+                    // Rip up only when the exploration found no free legal bel: with
+                    // the radius past ripup_radius (always so for sparse BRAM and DSP
+                    // columns) the nearest occupied bel would win otherwise, and each
+                    // evicted cell evicts the next.
+                    if (bestFreeBel != BelId())
+                        bestBel = bestFreeBel;
                     CellInfo *bound = ctx->getBoundBelCell(bestBel);
                     if (bound != nullptr) {
                         p->unbind_ctrl_set(bound->bel);
@@ -1317,6 +1361,26 @@ class HeAPPlacer
         bool placed;
         BelId bestBel;
         int best_inp_len;
+        BelId bestFreeBel;
+        int best_free_inp_len;
+
+        // Bel types with at most this many bels are scanned exhaustively
+        static constexpr int sparse_bel_limit = 2048;
+        dict<IdString, int> bel_counts;
+        int bel_count(IdString type)
+        {
+            auto found = bel_counts.find(type);
+            if (found != bel_counts.end())
+                return found->second;
+            FastBels::FastBelsData *data = nullptr;
+            p->fast_bels.getBelsForCellType(type, &data);
+            int count = 0;
+            for (auto &column : *data)
+                for (auto &bels : column)
+                    count += int(bels.size());
+            bel_counts[type] = count;
+            return count;
+        }
 
         typedef decltype(CellInfo::udata) cell_udata_t;
         cell_udata_t dont_solve = std::numeric_limits<cell_udata_t>::max();
@@ -1400,6 +1464,10 @@ class HeAPPlacer
                             if (drv_loc->second.global)
                                 continue;
                             input_len += std::abs(drv_loc->second.x - nx) + std::abs(drv_loc->second.y - ny);
+                        }
+                        if (bound == nullptr && input_len < best_free_inp_len) {
+                            best_free_inp_len = input_len;
+                            bestFreeBel = sz;
                         }
                         if (input_len < best_inp_len) {
                             best_inp_len = input_len;

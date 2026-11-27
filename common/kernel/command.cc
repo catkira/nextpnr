@@ -388,6 +388,8 @@ po::options_description CommandHandler::getGeneralOptions()
 
 #if !defined(NPNR_DISABLE_THREADS)
     general.add_options()("parallel-refine", "use new experimental parallelised engine for placement refinement");
+    general.add_options()("parallel-refine-no-median",
+                          "parallel refinement: skip the moves of each cell to the optimum of its nets");
 #endif
 
     general.add_options()("router2-heatmap", po::value<std::string>(),
@@ -564,6 +566,8 @@ void CommandHandler::setupContext(Context *ctx)
 
     if (vm.count("parallel-refine"))
         ctx->settings[ctx->id("placerHeap/parallelRefine")] = true;
+    if (vm.count("parallel-refine-no-median"))
+        ctx->settings[ctx->id("placer/medianMoves")] = false;
 
     if (vm.count("router2-heatmap"))
         ctx->settings[ctx->id("router2/heatmap")] = vm["router2-heatmap"].as<std::string>();

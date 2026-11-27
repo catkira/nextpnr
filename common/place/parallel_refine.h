@@ -32,6 +32,8 @@ struct ParallelRefineCfg : DetailPlaceCfg
     double lambda = 0.5f;
     int inner_iters = 15;
     int min_thread_size = 500;
+    // After each parallel iteration, try every single cell at the optimum of its nets
+    bool median_moves = true;
 };
 
 bool parallel_refine(Context *ctx, ParallelRefineCfg cfg);

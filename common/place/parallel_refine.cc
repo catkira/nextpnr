@@ -333,6 +333,112 @@ struct ThreadState : DetailPlacerThreadState
         }
     }
 
+    // The point that minimises the HPWL of a cell's nets: per axis, the median of the
+    // bounding-box edges of each net's other pins. Nets wider than median_max_users
+    // are left out: they barely move with one cell.
+    static constexpr int median_max_users = 32;
+    std::vector<int> median_xs, median_ys;
+    bool median_target(CellInfo *cell, int &tx, int &ty)
+    {
+        median_xs.clear();
+        median_ys.clear();
+        for (auto &port : cell->ports) {
+            NetInfo *ni = port.second.net;
+            if (ni == nullptr || int(ni->users.entries()) > median_max_users)
+                continue;
+            const int tidx = thread_net_idx.at(ni->udata);
+            if (tidx == -1 || ignored_nets.at(tidx))
+                continue;
+            int x0 = std::numeric_limits<int>::max(), y0 = x0;
+            int x1 = std::numeric_limits<int>::min(), y1 = x1;
+            auto take = [&](const CellInfo *other) {
+                if (other == nullptr || other == cell)
+                    return;
+                Loc l = other->isPseudo() ? other->getLocation()
+                                          : ctx->getBelLocation(local_cell2bel.at(other->name));
+                x0 = std::min(x0, l.x);
+                x1 = std::max(x1, l.x);
+                y0 = std::min(y0, l.y);
+                y1 = std::max(y1, l.y);
+            };
+            take(ni->driver.cell);
+            for (auto &usr : ni->users)
+                take(usr.cell);
+            if (x0 > x1)
+                continue;
+            median_xs.push_back(x0);
+            median_xs.push_back(x1);
+            median_ys.push_back(y0);
+            median_ys.push_back(y1);
+        }
+        if (median_xs.empty())
+            return false;
+        std::sort(median_xs.begin(), median_xs.end());
+        std::sort(median_ys.begin(), median_ys.end());
+        const size_t m = median_xs.size() / 2;
+        auto pick = [&](const std::vector<int> &v) { return v.at(m - 1) + rng.rng(v.at(m) - v.at(m - 1) + 1); };
+        tx = pick(median_xs);
+        ty = pick(median_ys);
+        return true;
+    }
+
+    // A bel for the cell near (tx, ty) inside the partition, a free one if any of a few
+    // samples is free
+    BelId bel_near(CellInfo *cell, int tx, int ty)
+    {
+        FastBels::FastBelsData *bel_data;
+        g.bels.getBelsForCellType(cell->type, &bel_data);
+        BelId taken;
+        for (int attempt = 0; attempt < 16; attempt++) {
+            const int r = 1 + attempt / 4;
+            const int nx = std::min(std::max(tx - r + rng.rng(2 * r + 1), p.x0), p.x1);
+            const int ny = std::min(std::max(ty - r + rng.rng(2 * r + 1), p.y0), p.y1);
+            if (nx < 0 || ny < 0 || nx >= int(bel_data->size()) || ny >= int(bel_data->at(nx).size()))
+                continue;
+            const auto &fb = bel_data->at(nx).at(ny);
+            if (fb.empty())
+                continue;
+            BelId bel = fb.at(rng.rng(int(fb.size())));
+            if (bel == cell->bel || !cell->testRegion(bel))
+                continue;
+            CellInfo *bound;
+            {
+#if !defined(NPNR_DISABLE_THREADS)
+                std::shared_lock<std::shared_timed_mutex> l(g.archapi_mutex);
+#endif
+                bound = ctx->getBoundBelCell(bel);
+            }
+            if (bound == nullptr)
+                return bel;
+            if (bound->cluster == ClusterId() && bound->belStrength <= STRENGTH_STRONG)
+                taken = bel;
+        }
+        return taken;
+    }
+
+    // Move each single cell to the optimum of its nets (or swap it with the cell there).
+    // The random moves only search a few tiles around a cell, so one left far from all of
+    // its connections by legalisation stays there without this.
+    void do_median_moves()
+    {
+        for (auto cell : p.cells) {
+            if (cell->belStrength > STRENGTH_STRONG || cell->cluster != ClusterId())
+                continue;
+            int tx, ty;
+            if (!median_target(cell, tx, ty))
+                continue;
+            Loc cur = ctx->getBelLocation(cell->bel);
+            if (std::abs(cur.x - tx) + std::abs(cur.y - ty) <= 1)
+                continue;
+            BelId bel = bel_near(cell, tx, ty);
+            if (bel == BelId())
+                continue;
+            ++n_move;
+            if (single_cell_swap(cell, bel))
+                ++n_accept;
+        }
+    }
+
     void run_iter()
     {
         setup_initial_state();
@@ -513,6 +619,18 @@ struct ParallelRefine
                 w.join();
             g.tmg.run();
             g.update_global_costs();
+            if (g.cfg.median_moves) {
+                // On the whole die, from one thread: a cell's optimum is often in
+                // another partition
+                auto &t0 = t.at(0);
+                t0.set_partition(PlacePartition(ctx));
+                t0.setup_initial_state();
+                t0.n_move = t0.n_accept = 0;
+                t0.do_median_moves();
+                if (ctx->verbose)
+                    log_info("    median moves: %d of %d accepted\n", t0.n_accept, t0.n_move);
+                g.update_global_costs();
+            }
             iter++;
             ctx->yield();
         }
@@ -525,6 +643,7 @@ struct ParallelRefine
 ParallelRefineCfg::ParallelRefineCfg(Context *ctx) : DetailPlaceCfg(ctx)
 {
     threads = ctx->setting<int>("threads", 8);
+    median_moves = ctx->setting<bool>("placer/medianMoves", true);
     // snap to nearest power of two; and minimum thread size
     int actual_threads = 1;
     while ((actual_threads * 2) <= threads && (int(ctx->cells.size()) / (actual_threads * 2)) >= min_thread_size)

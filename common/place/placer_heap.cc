@@ -155,7 +155,7 @@ struct ControlSetState
         if (count == 0)
             this->ctrl_set = -1;
     }
-    bool check(int32_t ctrl_set) { return count == 0 || ctrl_set == this->ctrl_set; }
+    bool check(int32_t ctrl_set) const { return count == 0 || ctrl_set == this->ctrl_set; }
 };
 
 } // namespace
@@ -737,7 +737,7 @@ class HeAPPlacer
 
         std::stable_sort(result.begin(), result.end(), [&](Loc a, Loc b) {
             int d0 = std::abs(a.x - cx) + std::abs(a.y - cy);
-            int d1 = std::abs(b.y - cx) + std::abs(b.y - cy);
+            int d1 = std::abs(b.x - cx) + std::abs(b.y - cy);
             return d0 < d1;
         });
 
@@ -1225,6 +1225,16 @@ class HeAPPlacer
                 }
             }
 
+            // In a dense legalisation the free legal bels for a single cell are rare:
+            // a LUT needs a free LUT bel whose site neighbour leaves it enough inputs,
+            // a flip-flop a slice whose flip-flops are empty or of its control set (on
+            // xc7 often a free bypass pin as well). The random search below finds
+            // them by luck, after thousands of attempts per cell. Scan the tiles
+            // nearest first instead; the random search (and its rip-up) remains the
+            // fallback when no tile has room.
+            if (ci->cluster == ClusterId() && place_single_nearest(ci))
+                return;
+
             // A sparse bel type (block RAM, DSP: a few hundred bels in a handful of
             // columns) is mostly missed by the random search below, which samples a
             // few grid points per radius: near the end of a dense legalisation it
@@ -1363,6 +1373,56 @@ class HeAPPlacer
         int best_inp_len;
         BelId bestFreeBel;
         int best_free_inp_len;
+
+        bool place_single_nearest(CellInfo *ci)
+        {
+            const bool is_ff = p->cfg.ff_bel_bucket != BelBucketId() && !p->cfg.disableCtrlSet &&
+                               ctx->getBelBucketForCellType(ci->type) == p->cfg.ff_bel_bucket;
+            const int32_t ctrl_set = (is_ff && p->cell_ctrl_set.count(ci->name)) ? p->cell_ctrl_set.at(ci->name) : -1;
+            const int cx = p->cell_locs.at(ci->name).x, cy = p->cell_locs.at(ci->name).y;
+            auto try_tile = [&](int x, int y) {
+                if (x < 0 || y < 0 || x > p->max_x || y > p->max_y)
+                    return false;
+                if (x >= int(fb->size()) || y >= int(fb->at(x).size()))
+                    return false;
+                const auto &tile = p->control_sets.at(x, y);
+                for (BelId bel : fb->at(x).at(y)) {
+                    if (!ctx->checkBelAvail(bel) || !ci->testRegion(bel))
+                        continue;
+                    if (ctrl_set != -1) {
+                        auto group = p->z_to_ctrl_set.find(ctx->getBelLocation(bel).z);
+                        const bool group_takes_this_set = tile.empty() || group == p->z_to_ctrl_set.end() ||
+                                                          tile.at(group->second).check(ctrl_set);
+                        if (!group_takes_this_set)
+                            continue;
+                    }
+                    ctx->bindBel(bel, ci, STRENGTH_WEAK);
+                    if (!ctx->isBelLocationValid(bel)) {
+                        ctx->unbindBel(bel);
+                        continue;
+                    }
+                    p->bind_ctrl_set(bel, ci->name);
+                    Loc bel_loc = ctx->getBelLocation(bel);
+                    p->cell_locs[ci->name].x = bel_loc.x;
+                    p->cell_locs[ci->name].y = bel_loc.y;
+                    placed = true;
+                    return true;
+                }
+                return false;
+            };
+            if (try_tile(cx, cy))
+                return true;
+            const int max_r = std::max(p->max_x, p->max_y);
+            for (int r = 1; r <= max_r; r++) {
+                for (int y = cy - r; y <= cy + r; y++)
+                    if (try_tile(cx - r, y) || try_tile(cx + r, y))
+                        return true;
+                for (int x = cx - r + 1; x <= cx + r - 1; x++)
+                    if (try_tile(x, cy - r) || try_tile(x, cy + r))
+                        return true;
+            }
+            return false;
+        }
 
         // Bel types with at most this many bels are scanned exhaustively
         static constexpr int sparse_bel_limit = 2048;

@@ -248,6 +248,7 @@ class HeAPPlacer
                      cfg.cell_placement_timeout);
         else
             log_info("Running main analytical placer.\n");
+        bool gave_up = false;
         while (stalled < 5 && (solved_hpwl <= legal_hpwl * 0.8)) {
             // Alternate between particular bel types and all bels
             for (auto &run : heap_runs) {
@@ -290,7 +291,15 @@ class HeAPPlacer
                 // Run strict legalisation to find a valid bel for all cells
                 update_all_chains();
                 spread_hpwl = total_hpwl();
-                legalise_placement_strict();
+                if (!legalise_placement_strict(!solution.empty())) {
+                    // A later iteration packs tighter than an earlier one could legalise;
+                    // the best legal placement so far stands.
+                    log_info("    at iteration #%d: legalisation did not converge, keeping the best legal "
+                             "placement\n",
+                             iter + 1);
+                    gave_up = true;
+                    break;
+                }
                 update_all_chains();
 
                 legal_hpwl = total_hpwl();
@@ -302,6 +311,8 @@ class HeAPPlacer
                          int(spread_hpwl), int(legal_hpwl),
                          std::chrono::duration<double>(run_stopt - run_startt).count());
             }
+            if (gave_up)
+                break;
 
             // Update timing weights
             if (cfg.timing_driven)
@@ -1071,10 +1082,12 @@ class HeAPPlacer
     }
 
     // Strict placement legalisation, performed after the initial HeAP spreading
-    void legalise_placement_strict()
+    // With a legal placement already saved, a legalisation that does not converge
+    // within a budget of calls gives up (returns false) instead of failing.
+    bool legalise_placement_strict(bool have_fallback = false)
     {
-        StrictLegaliser legaliser(this);
-        legaliser.run();
+        StrictLegaliser legaliser(this, have_fallback);
+        return legaliser.run();
     }
     // Implementation of the cut-based spreading as described in the HeAP/SimPL papers
 
@@ -1115,9 +1128,10 @@ class HeAPPlacer
     class StrictLegaliser
     {
       public:
-        StrictLegaliser(HeAPPlacer *p) : p(p), ctx(p->ctx) {};
+        StrictLegaliser(HeAPPlacer *p, bool have_fallback = false)
+                : p(p), ctx(p->ctx), have_fallback(have_fallback) {};
 
-        void run()
+        bool run()
         {
             auto startt = std::chrono::high_resolution_clock::now();
 
@@ -1159,6 +1173,8 @@ class HeAPPlacer
                              top.first);
 
                 legalise_cell(ci);
+                if (gave_up)
+                    return false;
 
                 if (ctx->verbose) {
                     auto ci_endt = std::chrono::high_resolution_clock::now();
@@ -1167,6 +1183,7 @@ class HeAPPlacer
             }
             auto endt = std::chrono::high_resolution_clock::now();
             p->sl_time += std::chrono::duration<float>(endt - startt).count();
+            return true;
         }
         void legalise_cell(CellInfo *ci)
         {
@@ -1188,6 +1205,10 @@ class HeAPPlacer
                 ripup_radius = std::min(std::max(p->max_x, p->max_y), ripup_radius * 2);
             }
 
+            if (have_fallback && total_iters_noreset > std::max(5000, 2 * int(p->solve_cells.size()))) {
+                gave_up = true;
+                return;
+            }
             if (total_iters_noreset > std::max(5000, 8 * int(ctx->cells.size()))) {
                 log_error("Unable to find legal placement for all cells, design is probably at utilisation limit.\n");
             }
@@ -1364,6 +1385,7 @@ class HeAPPlacer
         Context *ctx;
 
         int ripup_radius, chain_ripup_radius, total_iters, total_iters_noreset;
+        bool have_fallback = false, gave_up = false;
 
         FastBels::FastBelsData *fb;
 
@@ -1412,7 +1434,17 @@ class HeAPPlacer
             };
             if (try_tile(cx, cy))
                 return true;
-            const int max_r = std::max(p->max_x, p->max_y);
+            // Scan the whole die while that finds room. Once a full scan for this kind
+            // of cell has failed, there is no room left for it without rip-up, and
+            // every further full scan would walk the whole die for nothing: keep the
+            // rest of this legalisation's scans for the kind near the cell, and let
+            // the random search rip up.
+            // (a flip-flop's control set is part of the key: a full slice of one set
+            // says nothing about room for another)
+            const auto kind = std::make_pair(ctx->getBelBucketForCellType(ci->type), ctrl_set);
+            const int die_r = std::max(p->max_x, p->max_y);
+            const bool full_scan = !full_scan_failed.count(kind);
+            const int max_r = full_scan ? die_r : std::min(die_r, single_scan_radius);
             for (int r = 1; r <= max_r; r++) {
                 for (int y = cy - r; y <= cy + r; y++)
                     if (try_tile(cx - r, y) || try_tile(cx + r, y))
@@ -1421,8 +1453,15 @@ class HeAPPlacer
                     if (try_tile(x, cy - r) || try_tile(x, cy + r))
                         return true;
             }
+            if (full_scan)
+                full_scan_failed.insert(kind);
             return false;
         }
+
+        // Radius (in tiles) of the nearest-first scan for a single cell once a scan
+        // of the whole die has found no room for its bel type
+        static constexpr int single_scan_radius = 24;
+        pool<std::pair<BelBucketId, int32_t>> full_scan_failed;
 
         // Bel types with at most this many bels are scanned exhaustively
         static constexpr int sparse_bel_limit = 2048;

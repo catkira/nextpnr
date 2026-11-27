@@ -2003,11 +2003,18 @@ void XilinxImpl::assign_cell_tags()
                 if (chipdb_has_mem_timing)
                     ci->timing_index = mem_timing;
             }
+            // A LUT whose only load is an S or DI pin of the CARRY4 in its own cluster
+            // reaches it inside the site and needs no output mux. Any other carry load
+            // -- another chain's CYINIT, say, from a LUT of a LUT pair -- leaves the
+            // site through the mux like any net.
             ct.lut.only_drives_carry = false;
             if (ci->cluster != ClusterId() && ct.lut.output_count > 0 && ct.lut.output_sigs[0] != nullptr &&
-                ct.lut.output_sigs[0]->users.entries() == 1 &&
-                (*ct.lut.output_sigs[0]->users.begin()).cell->type == id_CARRY4)
-                ct.lut.only_drives_carry = true;
+                ct.lut.output_sigs[0]->users.entries() == 1) {
+                const PortRef &load = *ct.lut.output_sigs[0]->users.begin();
+                const std::string &pin = load.port.str(ctx);
+                const bool s_or_di = (pin.size() == 2 && pin[0] == 'S') || (pin.size() == 3 && pin.compare(0, 2, "DI") == 0);
+                ct.lut.only_drives_carry = load.cell->type == id_CARRY4 && load.cell->cluster == ci->cluster && s_or_di;
+            }
 
             const IdString addr_msb_sigs[] = {id_WA7, id_WA8, id_WA9};
             for (int i = 0; i < 3; i++)

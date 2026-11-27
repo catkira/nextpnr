@@ -1996,6 +1996,16 @@ void XilinxImpl::assign_cell_tags()
                 ct.carry.x_sigs[i] = nullptr;
             }
             ct.carry.x_sigs[0] = ci->getPort(id_CYINIT);
+            // DI inputs the packer left on the bypass pin (AX..DX) instead of O5
+            auto di_bypass = ci->attrs.find(ctx->id("X_DI_BYPASS"));
+            if (di_bypass != ci->attrs.end()) {
+                const int mask = int(di_bypass->second.as_int64());
+                for (int i = 0; i < 4; i++) {
+                    if (!(mask & (1 << i)) || ct.carry.x_sigs[i] != nullptr)
+                        continue;
+                    ct.carry.x_sigs[i] = ci->getPort(ctx->idf("DI%d", i));
+                }
+            }
         } else if (ci->type == id_RAMB18E1_RAMB18E1 || ci->type == id_RAMB36E1_RAMB36E1) {
             bool read_sdp = ((ci->type == id_RAMB18E1_RAMB18E1 &&
                               int_or_default(ci->params, ctx->id("READ_WIDTH_B"), 0) == 36) ||

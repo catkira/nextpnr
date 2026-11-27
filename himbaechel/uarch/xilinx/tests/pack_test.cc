@@ -531,3 +531,177 @@ TEST_F(XilinxPackTest, lut6_2_with_a_bel_and_no_output_is_an_error)
     XC7Packer p(ctx, xil);
     EXPECT_THROW(p.split_lut6_2(), log_execution_error_exception);
 }
+
+// A CARRY4 whose S inputs come from LUT2s of flip-flop outputs (a, b). DI is a, as
+// yosys maps a + b, or else another flip-flop output c. The sums feed flip-flops.
+struct CarryFixture
+{
+    CellInfo *c4;
+    std::vector<NetInfo *> a, b, di;
+    std::vector<CellInfo *> s_luts;
+};
+
+static NetInfo *ff_output(Context *ctx, const std::string &name)
+{
+    CellInfo *ff = ctx->createCell(ctx->id(name), id_FDRE);
+    ff->addOutput(id_Q);
+    NetInfo *q = ctx->createNet(ctx->id(name + "_q"));
+    ff->connectPort(id_Q, q);
+    return q;
+}
+
+static void ff_input(Context *ctx, const std::string &name, NetInfo *d)
+{
+    CellInfo *ff = ctx->createCell(ctx->id(name), id_FDRE);
+    ff->addInput(id_D);
+    ff->connectPort(id_D, d);
+}
+
+static CarryFixture make_adder(Context *ctx, XC7Packer &p, NetInfo *cyinit, bool di_is_s_input)
+{
+    CarryFixture f;
+    f.c4 = p.create_cell(id_CARRY4, ctx->id("adder"));
+    if (cyinit)
+        f.c4->connectPort(id_CYINIT, cyinit);
+    for (int i = 0; i < 4; i++) {
+        f.a.push_back(ff_output(ctx, stringf("a%d", i)));
+        f.b.push_back(ff_output(ctx, stringf("b%d", i)));
+        f.di.push_back(di_is_s_input ? f.a.back() : ff_output(ctx, stringf("c%d", i)));
+        NetInfo *s = ctx->createNet(ctx->idf("s%d", i));
+        f.s_luts.push_back(p.create_lut(stringf("s_lut%d", i), {f.a.back(), f.b.back()}, s, Property(6, 4)));
+        f.c4->connectPort(ctx->idf("S[%d]", i), s);
+        f.c4->connectPort(ctx->idf("DI[%d]", i), f.di.back());
+        NetInfo *o = ctx->createNet(ctx->idf("sum%d", i));
+        f.c4->connectPort(ctx->idf("O[%d]", i), o);
+        ff_input(ctx, stringf("sum_ff%d", i), o);
+    }
+    return f;
+}
+
+static CellInfo *packed_carry4(Context *ctx)
+{
+    for (auto &cell : ctx->cells)
+        if (cell.second->type == id_CARRY4)
+            return cell.second.get();
+    return nullptr;
+}
+
+static int feed_through_luts(Context *ctx)
+{
+    int count = 0;
+    for (auto &cell : ctx->cells)
+        if (cell.first.str(ctx).find("$LUT$") != std::string::npos)
+            count++;
+    return count;
+}
+
+TEST_F(XilinxPackTest, carry_di_from_a_flip_flop_takes_the_bypass_pin)
+{
+    // DI is a flip-flop output the S LUT does not read, so O5 would need a
+    // feed-through LUT with an input of its own; it takes AX..DX instead.
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    CarryFixture f = make_adder(ctx, p, ctx->nets.at(ctx->id("$PACKER_GND_NET")).get(), false);
+
+    p.pack_carries();
+
+    CellInfo *c4 = packed_carry4(ctx);
+    ASSERT_NE(c4, nullptr);
+    EXPECT_EQ(feed_through_luts(ctx), 0);
+    for (int i = 0; i < 4; i++) {
+        EXPECT_EQ(c4->getPort(ctx->idf("DI%d", i)), f.di.at(i));
+        EXPECT_EQ(f.s_luts.at(i)->cluster, c4->cluster);
+        EXPECT_EQ(f.s_luts.at(i)->constr_z, (i << 4) | BEL_6LUT);
+    }
+    EXPECT_EQ(int_or_default(c4->attrs, ctx->id("X_DI_BYPASS"), 0), 0xF);
+    // A constant-zero carry-in is PRECYINIT's 0 input, which leaves AX to DI[0]
+    EXPECT_EQ(c4->getPort(id_CYINIT), nullptr);
+    EXPECT_FALSE(c4->attrs.count(ctx->id("X_CYINIT_VCC")));
+}
+
+TEST_F(XilinxPackTest, carry_di_read_by_the_s_lut_passes_through_o5)
+{
+    // DI = a already enters the LUT6 for S = a ^ b: O5 passes it through at no
+    // input cost, as Vivado does, and AX stays free
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    CarryFixture f = make_adder(ctx, p, ctx->nets.at(ctx->id("$PACKER_GND_NET")).get(), true);
+
+    p.pack_carries();
+
+    CellInfo *c4 = packed_carry4(ctx);
+    ASSERT_NE(c4, nullptr);
+    EXPECT_EQ(int_or_default(c4->attrs, ctx->id("X_DI_BYPASS"), 0), 0);
+    EXPECT_EQ(feed_through_luts(ctx), 4);
+    for (int i = 0; i < 4; i++) {
+        NetInfo *di = c4->getPort(ctx->idf("DI%d", i));
+        ASSERT_NE(di, nullptr);
+        CellInfo *ft = di->driver.cell;
+        ASSERT_NE(ft, nullptr);
+        EXPECT_EQ(ft->getPort(id_I0), f.a.at(i));
+        EXPECT_EQ(ft->cluster, c4->cluster);
+        EXPECT_EQ(ft->constr_z, (i << 4) | BEL_5LUT);
+        EXPECT_EQ(f.s_luts.at(i)->constr_z, (i << 4) | BEL_6LUT);
+    }
+}
+
+TEST_F(XilinxPackTest, carry_s_lut6_packs_when_di_takes_the_bypass_pin)
+{
+    // With O5 unused the S driver may be a LUT6
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    CarryFixture f = make_adder(ctx, p, ctx->nets.at(ctx->id("$PACKER_GND_NET")).get(), false);
+    std::vector<NetInfo *> ins;
+    for (int j = 0; j < 6; j++)
+        ins.push_back(ff_output(ctx, stringf("x%d", j)));
+    NetInfo *s6 = ctx->createNet(ctx->id("s6"));
+    CellInfo *lut6 = p.create_lut("s_lut6", ins, s6, Property(0x6996966996696996LL, 64));
+    f.c4->disconnectPort(ctx->id("S[1]"));
+    f.c4->connectPort(ctx->id("S[1]"), s6);
+
+    p.pack_carries();
+
+    CellInfo *c4 = packed_carry4(ctx);
+    ASSERT_NE(c4, nullptr);
+    EXPECT_EQ(feed_through_luts(ctx), 0);
+    EXPECT_EQ(lut6->cluster, c4->cluster);
+    EXPECT_EQ(lut6->constr_z, (1 << 4) | BEL_6LUT);
+}
+
+TEST_F(XilinxPackTest, carry_constant_one_carry_in_is_a_fasm_attribute)
+{
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    make_adder(ctx, p, ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get(), false);
+
+    p.pack_carries();
+
+    CellInfo *c4 = packed_carry4(ctx);
+    ASSERT_NE(c4, nullptr);
+    EXPECT_EQ(c4->getPort(id_CYINIT), nullptr);
+    EXPECT_TRUE(c4->attrs.count(ctx->id("X_CYINIT_VCC")));
+    EXPECT_EQ(int_or_default(c4->attrs, ctx->id("X_DI_BYPASS"), 0), 0xF);
+}
+
+TEST_F(XilinxPackTest, carry_signal_carry_in_keeps_ax_from_di0)
+{
+    // A signal carry-in arrives on AX, so DI[0] keeps its feed-through LUT on O5
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    NetInfo *cin = ff_output(ctx, "cin");
+    make_adder(ctx, p, cin, false);
+
+    p.pack_carries();
+
+    CellInfo *c4 = packed_carry4(ctx);
+    ASSERT_NE(c4, nullptr);
+    EXPECT_EQ(c4->getPort(id_CYINIT), cin);
+    EXPECT_EQ(int_or_default(c4->attrs, ctx->id("X_DI_BYPASS"), 0), 0xE);
+    NetInfo *di0 = c4->getPort(id_DI0);
+    ASSERT_NE(di0, nullptr);
+    ASSERT_NE(di0->driver.cell, nullptr);
+    EXPECT_EQ(di0->driver.cell->type, id_LUT1);
+    EXPECT_EQ(di0->driver.cell->cluster, c4->cluster);
+    EXPECT_EQ(di0->driver.cell->constr_z, (0 << 4) | BEL_5LUT);
+    EXPECT_EQ(feed_through_luts(ctx), 1);
+}

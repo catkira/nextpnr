@@ -1071,6 +1071,9 @@ struct FasmBackend
         write_routing_bel(get_site_wire(carry->bel, "PRECYINIT_OUT"));
         if (carry->getPort(id_CIN) != nullptr)
             write_bit("PRECYINIT.CIN");
+        // The packer disconnects a constant CYINIT: 0 is PRECYINIT's all-clear state (C0)
+        else if (carry->getPort(id_CYINIT) == nullptr && carry->attrs.count(ctx->id("X_CYINIT_VCC")))
+            write_bit("PRECYINIT.C1");
         push("CARRY4");
         for (char c : {'A', 'B', 'C', 'D'})
             write_routing_bel(get_site_wire(carry->bel, stringf("%cCY0_OUT", c)));

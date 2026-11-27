@@ -1226,8 +1226,12 @@ void XilinxImpl::configureRouter2(Router2Cfg &cfg)
 
 void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
 {
-    cfg.hpwl_scale_x = 2;
-    cfg.hpwl_scale_y = 1;
+    // A grid column is narrower than a grid row is tall: switch-box columns sit about
+    // 2.4 grid columns apart (the logic, block RAM and DSP columns between them), the
+    // rows one apart. One grid step up or down costs the router about twice as much as
+    // one sideways.
+    cfg.hpwl_scale_x = 1;
+    cfg.hpwl_scale_y = 2;
     // command.cc stores the generic HeAP default when --placer-heap-beta is
     // absent, as the text std::to_string(0.9), so the setting is always
     // present.  This arch wants 0.5 in that case.  Any other value came from

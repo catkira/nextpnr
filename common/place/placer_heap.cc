@@ -412,7 +412,10 @@ class HeAPPlacer
 
 #if !defined(NPNR_DISABLE_THREADS)
         if (cfg.parallelRefine) {
-            if (!parallel_refine(ctx, ParallelRefineCfg(ctx))) {
+            ParallelRefineCfg refine_cfg(ctx);
+            refine_cfg.hpwl_scale_x = cfg.hpwl_scale_x;
+            refine_cfg.hpwl_scale_y = cfg.hpwl_scale_y;
+            if (!parallel_refine(ctx, refine_cfg)) {
                 return false;
             }
         } else
@@ -629,8 +632,10 @@ class HeAPPlacer
                 continue;
             auto &col = ff_bels->at(x);
             for (int y = 0; y <= max_y; y++) {
-                if (y < int(col.size()) && !col.at(y).empty())
+                if (y < int(col.size()) && !col.at(y).empty()) {
                     control_sets.at(x, y).resize(cfg.ff_control_set_groups.size());
+                    ctrl_groups_total += int(cfg.ff_control_set_groups.size());
+                }
             }
         }
         for (int g = 0; g < int(cfg.ff_control_set_groups.size()); g++) {
@@ -669,7 +674,10 @@ class HeAPPlacer
         if (ctx->getBelBucketForBel(bel) != cfg.ff_bel_bucket)
             return;
         auto loc = ctx->getBelLocation(bel);
-        control_sets.at(loc.x, loc.y).at(z_to_ctrl_set.at(loc.z)).bind(cell_ctrl_set.at(cell));
+        auto &state = control_sets.at(loc.x, loc.y).at(z_to_ctrl_set.at(loc.z));
+        if (state.count == 0)
+            ++ctrl_groups_used;
+        state.bind(cell_ctrl_set.at(cell));
     }
 
     void unbind_ctrl_set(BelId bel)
@@ -686,7 +694,11 @@ class HeAPPlacer
         if (fnd == z_to_ctrl_set.end())
             return;
         tile.at(fnd->second).unbind();
+        if (tile.at(fnd->second).count == 0)
+            --ctrl_groups_used;
     }
+    // Control-set groups (slices on xc7) in the device, and those holding a flip-flop
+    int ctrl_groups_total = 0, ctrl_groups_used = 0;
 
     int32_t get_cluster_control_set(ClusterId cluster)
     {
@@ -747,8 +759,8 @@ class HeAPPlacer
         }
 
         std::stable_sort(result.begin(), result.end(), [&](Loc a, Loc b) {
-            int d0 = std::abs(a.x - cx) + std::abs(a.y - cy);
-            int d1 = std::abs(b.x - cx) + std::abs(b.y - cy);
+            int d0 = cfg.hpwl_scale_x * std::abs(a.x - cx) + cfg.hpwl_scale_y * std::abs(a.y - cy);
+            int d1 = cfg.hpwl_scale_x * std::abs(b.x - cx) + cfg.hpwl_scale_y * std::abs(b.y - cy);
             return d0 < d1;
         });
 
@@ -1290,7 +1302,8 @@ class HeAPPlacer
                 for (int x = 0; x < int(fb->size()); x++)
                     for (int y = 0; y < int(fb->at(x).size()); y++)
                         for (BelId bel : fb->at(x).at(y)) {
-                            const int dist = std::abs(x - loc.x) + std::abs(y - loc.y);
+                            const int dist = p->cfg.hpwl_scale_x * std::abs(x - loc.x) +
+                                             p->cfg.hpwl_scale_y * std::abs(y - loc.y);
                             if (dist >= nearest_dist || !ctx->checkBelAvail(bel) || !ci->testRegion(bel))
                                 continue;
                             ctx->bindBel(bel, ci, STRENGTH_WEAK);
@@ -1423,38 +1436,53 @@ class HeAPPlacer
                                ctx->getBelBucketForCellType(ci->type) == p->cfg.ff_bel_bucket;
             const int32_t ctrl_set = (is_ff && p->cell_ctrl_set.count(ci->name)) ? p->cell_ctrl_set.at(ci->name) : -1;
             const int cx = p->cell_locs.at(ci->name).x, cy = p->cell_locs.at(ci->name).y;
-            auto try_tile = [&](int x, int y) {
+            // A legal free bel in the tile, one whose control-set group already holds the
+            // cell's control set first (`joins`); with join_only nothing else.
+            auto find_in_tile = [&](int x, int y, bool join_only, bool &joins) -> BelId {
                 if (x < 0 || y < 0 || x > p->max_x || y > p->max_y)
-                    return false;
+                    return BelId();
                 if (x >= int(fb->size()) || y >= int(fb->at(x).size()))
-                    return false;
+                    return BelId();
                 const auto &tile = p->control_sets.at(x, y);
+                BelId claim;
                 for (BelId bel : fb->at(x).at(y)) {
                     if (!ctx->checkBelAvail(bel) || !ci->testRegion(bel))
                         continue;
-                    if (ctrl_set != -1) {
+                    bool bel_joins = false;
+                    if (ctrl_set != -1 && !tile.empty()) {
                         auto group = p->z_to_ctrl_set.find(ctx->getBelLocation(bel).z);
-                        const bool group_takes_this_set = tile.empty() || group == p->z_to_ctrl_set.end() ||
-                                                          tile.at(group->second).check(ctrl_set);
-                        if (!group_takes_this_set)
-                            continue;
+                        if (group != p->z_to_ctrl_set.end()) {
+                            const auto &state = tile.at(group->second);
+                            if (!state.check(ctrl_set))
+                                continue;
+                            bel_joins = state.count > 0;
+                        }
                     }
-                    ctx->bindBel(bel, ci, STRENGTH_WEAK);
-                    if (!ctx->isBelLocationValid(bel)) {
-                        ctx->unbindBel(bel);
+                    if ((join_only || claim != BelId()) && !bel_joins)
                         continue;
+                    ctx->bindBel(bel, ci, STRENGTH_WEAK);
+                    const bool legal = ctx->isBelLocationValid(bel);
+                    ctx->unbindBel(bel);
+                    if (!legal)
+                        continue;
+                    if (bel_joins || ctrl_set == -1) {
+                        joins = true;
+                        return bel;
                     }
-                    p->bind_ctrl_set(bel, ci->name);
-                    Loc bel_loc = ctx->getBelLocation(bel);
-                    p->cell_locs[ci->name].x = bel_loc.x;
-                    p->cell_locs[ci->name].y = bel_loc.y;
-                    placed = true;
-                    return true;
+                    claim = bel;
                 }
-                return false;
+                joins = false;
+                return claim;
             };
-            if (try_tile(cx, cy))
+            auto commit = [&](BelId bel) {
+                ctx->bindBel(bel, ci, STRENGTH_WEAK);
+                p->bind_ctrl_set(bel, ci->name);
+                Loc bel_loc = ctx->getBelLocation(bel);
+                p->cell_locs[ci->name].x = bel_loc.x;
+                p->cell_locs[ci->name].y = bel_loc.y;
+                placed = true;
                 return true;
+            };
             // Scan the whole die while that finds room. Once a full scan for this kind
             // of cell has failed, there is no room left for it without rip-up, and
             // every further full scan would walk the whole die for nothing: keep the
@@ -1462,22 +1490,66 @@ class HeAPPlacer
             // the random search rip up.
             // (a flip-flop's control set is part of the key: a full slice of one set
             // says nothing about room for another)
+            //
+            // A flip-flop that opens a slice's control-set group takes that group's
+            // other flip-flop bels from every other control set; with thousands of sets
+            // the slices fragment until flip-flops find no room at all. A group that
+            // already holds the set is taken over an empty one somewhat further out, the
+            // more so the fewer empty groups are left.
+            //
+            // The rings are of equal wirelength cost (hpwl_scale_x * |dx| + hpwl_scale_y * |dy|),
+            // so a cell is not moved along the axis the grid makes look short.
             const auto kind = std::make_pair(ctx->getBelBucketForCellType(ci->type), ctrl_set);
-            const int die_r = std::max(p->max_x, p->max_y);
+            const int sx = p->cfg.hpwl_scale_x, sy = p->cfg.hpwl_scale_y;
+            const int die_d = sx * p->max_x + sy * p->max_y;
             const bool full_scan = !full_scan_failed.count(kind);
-            const int max_r = full_scan ? die_r : std::min(die_r, single_scan_radius);
-            for (int r = 1; r <= max_r; r++) {
-                for (int y = cy - r; y <= cy + r; y++)
-                    if (try_tile(cx - r, y) || try_tile(cx + r, y))
+            const int max_d = full_scan ? die_d : std::min(die_d, single_scan_radius * std::max(sx, sy));
+            BelId claim;
+            int claim_d = -1;
+            // An empty group gets dearer as they run out
+            const int free_groups = std::max(1, p->ctrl_groups_total - p->ctrl_groups_used);
+            const int slack = std::min(claim_slack * std::max(1, p->ctrl_groups_total) / free_groups,
+                                       8 * claim_slack);
+            auto visit = [&](int x, int y) {
+                bool joins = false;
+                BelId bel = find_in_tile(x, y, claim != BelId(), joins);
+                if (bel == BelId())
+                    return false;
+                if (joins)
+                    return commit(bel);
+                claim = bel;
+                return false;
+            };
+            for (int d = 0; d <= max_d; d++) {
+                for (int ady = 0; ady * sy <= d; ady++) {
+                    const int rem = d - ady * sy;
+                    if (rem % sx != 0)
+                        continue;
+                    const int adx = rem / sx;
+                    if (cx + adx > p->max_x && cx - adx < 0)
+                        continue;
+                    if (cy + ady > p->max_y && cy - ady < 0)
+                        break;
+                    if (visit(cx + adx, cy + ady) || (adx != 0 && visit(cx - adx, cy + ady)) ||
+                        (ady != 0 && visit(cx + adx, cy - ady)) || (adx != 0 && ady != 0 && visit(cx - adx, cy - ady)))
                         return true;
-                for (int x = cx - r + 1; x <= cx + r - 1; x++)
-                    if (try_tile(x, cy - r) || try_tile(x, cy + r))
-                        return true;
+                }
+                if (claim != BelId() && claim_d == -1)
+                    claim_d = d;
+                if (claim != BelId() && d >= claim_d + slack)
+                    return commit(claim);
             }
+            if (claim != BelId())
+                return commit(claim);
             if (full_scan)
                 full_scan_failed.insert(kind);
             return false;
         }
+
+        // How much further (in wirelength cost: tiles times hpwl_scale) a flip-flop looks
+        // for a slice already holding its control set once it has found an empty one, with
+        // all groups free; scaled up by the share of groups in use
+        static constexpr int claim_slack = 8;
 
         // Radius (in tiles) of the nearest-first scan for a single cell once a scan
         // of the whole die has found no room for its bel type
@@ -1583,7 +1655,8 @@ class HeAPPlacer
                                 continue;
                             if (drv_loc->second.global)
                                 continue;
-                            input_len += std::abs(drv_loc->second.x - nx) + std::abs(drv_loc->second.y - ny);
+                            input_len += p->cfg.hpwl_scale_x * std::abs(drv_loc->second.x - nx) +
+                                         p->cfg.hpwl_scale_y * std::abs(drv_loc->second.y - ny);
                         }
                         if (bound == nullptr && input_len < best_free_inp_len) {
                             best_free_inp_len = input_len;

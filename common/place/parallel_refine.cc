@@ -196,7 +196,9 @@ struct ThreadState : DetailPlacerThreadState
         IdString targetType = cell->type;
         Loc curr_loc = ctx->getBelLocation(cell->bel);
 
-        int dx = g.radius, dy = g.radius;
+        // Equal wirelength cost both ways: the axis with the smaller hpwl scale goes further
+        const int s_min = std::min(g.cfg.hpwl_scale_x, g.cfg.hpwl_scale_y);
+        int dx = g.radius * g.cfg.hpwl_scale_y / s_min, dy = g.radius * g.cfg.hpwl_scale_x / s_min;
         if (cell->region != nullptr && cell->region->constr_bels) {
             dx = std::min(g.cfg.hpwl_scale_x * g.radius,
                           (g.region_bounds[cell->region->name].x1 - g.region_bounds[cell->region->name].x0) + 1);
@@ -318,8 +320,10 @@ struct ThreadState : DetailPlacerThreadState
         rng.shuffle(tiles);
         for (auto &t : tiles) {
             int x = t.first, y = t.second;
-            int lx = std::max(x - g.radius, p.x0), rx = std::min(x + g.radius, p.x1);
-            int by = std::max(y - g.radius, p.y0), ty = std::min(y + g.radius, p.y1);
+            const int s_min = std::min(g.cfg.hpwl_scale_x, g.cfg.hpwl_scale_y);
+            const int rx_ = g.radius * g.cfg.hpwl_scale_y / s_min, ry_ = g.radius * g.cfg.hpwl_scale_x / s_min;
+            int lx = std::max(x - rx_, p.x0), rx = std::min(x + rx_, p.x1);
+            int by = std::max(y - ry_, p.y0), ty = std::min(y + ry_, p.y1);
             int xn = lx + rng.rng((rx - lx) + 1);
             int yn = by + rng.rng((ty - by) + 1);
             ++n_move;

@@ -84,13 +84,15 @@ def include_pip(tile_type, p):
     # if tile_type.startswith("HCLK_CMT") and "FREQ_REF" in p.dst_wire().name():
     #     return False
     if tile_type.startswith("HCLK_IOI"):
-        if "RCLK_BEFORE_DIV" in p.dst_wire().name() and "IMUX" in p.src_wire().name():
-            return False
+        # RCLK_IMUX -> RCLK_BEFORE_DIV is a BUFR's input from the fabric, the only
+        # way to a BUFR from a global buffer (BUFG -> GCLK -> GFAN -> IMUX): kept,
+        # and is_pip_unavail opens it only into a placed BUFR.
         # NOTE: the fork (nextpnr-xilinx) does NOT filter the *_DMUX <-
         # I2IOCLK_TOP pips, and they are required to route a placed BUFR's
         # dedicated clock input (IOB -> HCLK_IOI -> BUFR.I).  Dropping them
         # here made every BUFR design unroutable ("Failed to route arc ...
         # from IOB_X..INBUF_EN_OUT to BUFR_X..I").  Keep them.
+        pass
     if "IOI" in tile_type:
         if "CLKB" in p.dst_wire().name() and "IMUX22" in p.src_wire().name():
             return False

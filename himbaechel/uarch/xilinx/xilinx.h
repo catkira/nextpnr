@@ -183,6 +183,13 @@ struct XilinxImpl : HimbaechelAPI
     // Cached: is_pip_unavail is on the router's hot path.
     mutable bool design_has_bufr = false;
     mutable bool design_has_bufr_valid = false;
+    // The fabric pips into a BUFR's input (RCLK_IMUX -> RCLK_BEFORE_DIV), each with
+    // the BUFR bel it feeds: open only into a placed BUFR, so no other net runs
+    // through an empty BUFR's divider path
+    mutable dict<PipId, BelId> fabric_bufr_pips;
+    mutable std::vector<bool> tile_has_fabric_bufr_pip;
+    mutable bool fabric_bufr_pips_valid = false;
+    void build_fabric_bufr_pips() const;
     bool checkPipAvail(PipId pip) const override { return !is_pip_unavail(pip); }
     bool checkPipAvailForNet(PipId pip, const NetInfo *net) const override { return !is_pip_unavail(pip); }
 

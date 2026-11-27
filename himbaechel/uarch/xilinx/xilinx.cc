@@ -421,6 +421,31 @@ void XilinxImpl::update_bram_bel(BelId bel, CellInfo *cell)
     tts.bts->cells[z] = cell;
 }
 
+void XilinxImpl::build_fabric_bufr_pips() const
+{
+    tile_has_fabric_bufr_pip.assign(ctx->chip_info->width * ctx->chip_info->height, false);
+    for (BelId bel : ctx->getBels()) {
+        if (ctx->getBelType(bel) != id_BUFR_BUFR)
+            continue;
+        WireId input = ctx->getBelPinWire(bel, id_I);
+        if (input == WireId())
+            continue;
+        // the BUFR's I site pin comes from RCLK_BEFORE_DIVn, which the fabric
+        // reaches through RCLK_IMUXm
+        for (PipId entry : ctx->getPipsUphill(input)) {
+            WireId before_div = ctx->getPipSrcWire(entry);
+            for (PipId pip : ctx->getPipsUphill(before_div)) {
+                const std::string src = ctx->nameOfWire(ctx->getPipSrcWire(pip));
+                if (src.find("RCLK_IMUX") == std::string::npos)
+                    continue;
+                fabric_bufr_pips[pip] = bel;
+                tile_has_fabric_bufr_pip.at(pip.tile) = true;
+            }
+        }
+    }
+    fabric_bufr_pips_valid = true;
+}
+
 bool XilinxImpl::is_pip_unavail(PipId pip) const
 {
     const auto &pip_data = chip_pip_info(ctx->chip_info, pip);
@@ -454,6 +479,15 @@ bool XilinxImpl::is_pip_unavail(PipId pip) const
     // since deciding which regional clock a given BUFR serves needs placement
     // context this predicate does not have.
     if (pip_type == PIP_TILE_ROUTING) {
+        if (!fabric_bufr_pips_valid)
+            build_fabric_bufr_pips();
+        if (tile_has_fabric_bufr_pip.at(pip.tile)) {
+            auto into_bufr = fabric_bufr_pips.find(pip);
+            const bool into_an_empty_bufr =
+                    into_bufr != fabric_bufr_pips.end() && ctx->getBoundBelCell(into_bufr->second) == nullptr;
+            if (into_an_empty_bufr)
+                return true;
+        }
         if (!design_has_bufr_valid) {
             design_has_bufr = false;
             for (auto &cell : ctx->cells)

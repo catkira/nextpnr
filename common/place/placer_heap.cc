@@ -1213,6 +1213,26 @@ class HeAPPlacer
                 log_error("Unable to find legal placement for all cells, design is probably at utilisation limit.\n");
             }
 
+            if (ci->cluster == ClusterId() && p->cfg.get_preferred_bels) {
+                preferred.clear();
+                p->cfg.get_preferred_bels(ctx, ci, preferred);
+                for (BelId bel : preferred) {
+                    if (!ctx->checkBelAvail(bel) || !ci->testRegion(bel) || !p->test_ctrl_set(bel, ci->name))
+                        continue;
+                    ctx->bindBel(bel, ci, STRENGTH_WEAK);
+                    if (!ctx->isBelLocationValid(bel)) {
+                        ctx->unbindBel(bel);
+                        continue;
+                    }
+                    p->bind_ctrl_set(bel, ci->name);
+                    Loc bel_loc = ctx->getBelLocation(bel);
+                    p->cell_locs[ci->name].x = bel_loc.x;
+                    p->cell_locs[ci->name].y = bel_loc.y;
+                    placed = true;
+                    return;
+                }
+            }
+
             if (p->cfg.ff_bel_bucket != BelBucketId() && !p->cfg.disableCtrlSet) {
                 // Try placing based on same control set in window first
                 int32_t ctrl_set = -1;
@@ -1391,6 +1411,7 @@ class HeAPPlacer
 
         int radius, iter, iter_at_radius, total_iters_for_cell, need_to_explore;
         bool placed;
+        std::vector<BelId> preferred;
         BelId bestBel;
         int best_inp_len;
         BelId bestFreeBel;

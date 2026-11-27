@@ -87,6 +87,9 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("lut-pairing", po::value<std::string>(),
                            "before placing, put LUTs that together read at most five nets on one LUT site: on "
                            "(default) or off");
+    specific.add_options()("heap-ff-follow", po::value<std::string>(),
+                           "HeAP legalises flip-flops after LUTs and carries, each next to the LUT or carry "
+                           "driving it where it fits: on (default) or off");
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
@@ -1235,7 +1238,50 @@ void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
     if (beta_is_generic_default)
         cfg.beta = 0.5;
     cfg.placeAllAtOnce = true;
-    cfg.get_cell_legalisation_weight = [this](Context *, CellInfo *ci) {
+    std::string ff_follow_mode = "on";
+    if (ctx->args.options.count("heap-ff-follow"))
+        ff_follow_mode = ctx->args.options.at("heap-ff-follow").as<std::string>();
+    if (ff_follow_mode != "on" && ff_follow_mode != "off")
+        log_error("-o heap-ff-follow takes on or off, not '%s'\n", ff_follow_mode.c_str());
+    const bool ff_follow = ff_follow_mode == "on";
+    if (ff_follow) {
+        // A flip-flop reads its D input from the LUT or carry beside it for free; from
+        // anywhere else it needs the slice's bypass pin for its letter, of which a dense
+        // slice has few left. Offer the bels beside the driver first.
+        cfg.get_preferred_bels = [](Context *ctx, const CellInfo *ci, std::vector<BelId> &bels) {
+            if (ci->type != id_SLICE_FFX)
+                return;
+            const NetInfo *d = ci->getPort(id_D);
+            if (d == nullptr || d->driver.cell == nullptr || d->driver.cell->bel == BelId())
+                return;
+            const CellInfo *drv = d->driver.cell;
+            const Loc dl = ctx->getBelLocation(drv->bel);
+            auto add = [&](int letter, int func) {
+                BelId bel = ctx->getBelByLocation(Loc(dl.x, dl.y, (letter << 4) | func));
+                if (bel != BelId())
+                    bels.push_back(bel);
+            };
+            if (drv->type == id_SLICE_LUTX) {
+                const int letter = dl.z >> 4;
+                if (d->driver.port == id_O6) {
+                    add(letter, BEL_FF);
+                } else if (d->driver.port == id_O5) {
+                    add(letter, BEL_FF2);
+                    add(letter, BEL_FF);
+                }
+            } else if (drv->type == id_CARRY4) {
+                // O0..O3 and CO0..CO3 reach the flip-flop of the same letter
+                const std::string port = d->driver.port.str(ctx);
+                const char last = port.empty() ? 0 : port.back();
+                if (last >= '0' && last <= '3')
+                    add((dl.z >> 6) * 4 + (last - '0'), BEL_FF);
+            }
+        };
+    }
+    cfg.get_cell_legalisation_weight = [this, ff_follow](Context *, CellInfo *ci) {
+        // Flip-flops last: the LUTs and carries driving them are placed by then
+        if (ff_follow && ci->type == id_SLICE_FFX && ci->cluster == ClusterId())
+            return 0;
         // A RAMB36 needs a block RAM tile with both RAMB18 halves free, and the
         // legaliser rips up only the cell on the bel it tries, never a RAMB18 in
         // the same tile. Placed in any order, RAMB18s spread one per tile and can

@@ -95,6 +95,12 @@ struct PlacerHeapCfg
     std::function<int32_t(Context *, const CellInfo *)> get_cell_control_set = [](Context *, const CellInfo *) {
         return -1;
     };
+
+    // Optional: bels the strict legaliser tries first for a cell outside any cluster, best
+    // first, given what is placed so far (on xc7: the flip-flop next to the LUT or carry that
+    // drives it, so its D input stays inside the slice). A bel that is taken or illegal is
+    // skipped; when none is left the usual nearest-first search runs.
+    std::function<void(Context *, const CellInfo *, std::vector<BelId> &)> get_preferred_bels;
 };
 
 extern bool placer_heap(Context *ctx, PlacerHeapCfg cfg);

@@ -1202,6 +1202,13 @@ void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
         cfg.beta = 0.5;
     cfg.placeAllAtOnce = true;
     cfg.get_cell_legalisation_weight = [this](Context *, CellInfo *ci) {
+        // A RAMB36 needs a block RAM tile with both RAMB18 halves free, and the
+        // legaliser rips up only the cell on the bel it tries, never a RAMB18 in
+        // the same tile. Placed in any order, RAMB18s spread one per tile and can
+        // leave fewer whole tiles than RAMB36s, which then rip each other up for
+        // good. Placing RAMB36s first leaves RAMB18s the rest, two to a tile.
+        if (ci->type == id_RAMB36E1_RAMB36E1)
+            return 2;
         if (ci->type != id_SLICE_LUTX)
             return 1;
         auto tags = get_tags(ci);

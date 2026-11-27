@@ -24,6 +24,7 @@
 #include "command.h"
 #include "gtest/gtest.h"
 #include "nextpnr.h"
+#include "placer_heap.h"
 #include "uarch/xilinx/pack.h"
 #include "uarch/xilinx/xilinx.h"
 #define HIMBAECHEL_CONSTIDS "uarch/xilinx/constids.inc"
@@ -761,4 +762,21 @@ TEST_F(XilinxPackTest, lut_pairing_can_be_switched_off)
 
     EXPECT_EQ(l2a->cluster, ClusterId());
     EXPECT_EQ(l2b->cluster, ClusterId());
+}
+
+TEST_F(XilinxPackTest, heap_legalises_ramb36_before_ramb18)
+{
+    // A RAMB36 needs both RAMB18 halves of a tile; the legaliser cannot rip up a
+    // RAMB18 for it, so RAMB36s have to be placed first
+    // the command line's defaults
+    ctx->settings[ctx->id("placerHeap/alpha")] = std::to_string(0.1);
+    ctx->settings[ctx->id("placerHeap/beta")] = std::to_string(0.9);
+    ctx->settings[ctx->id("placerHeap/criticalityExponent")] = std::to_string(2);
+    ctx->settings[ctx->id("placerHeap/timingWeight")] = std::to_string(10);
+    ctx->settings[ctx->id("timing_driven")] = std::to_string(1);
+    PlacerHeapCfg cfg(ctx);
+    xil->configurePlacerHeap(cfg);
+    CellInfo *r36 = ctx->createCell(ctx->id("r36"), id_RAMB36E1_RAMB36E1);
+    CellInfo *r18 = ctx->createCell(ctx->id("r18"), id_RAMB18E1_RAMB18E1);
+    EXPECT_GT(cfg.get_cell_legalisation_weight(ctx, r36), cfg.get_cell_legalisation_weight(ctx, r18));
 }

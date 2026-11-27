@@ -286,6 +286,11 @@ struct XilinxImpl : HimbaechelAPI
 
     // Improved delay predictions where sites are located far from their associated interconnect
     dict<WireId, Loc> source_locs, sink_locs;
+    // Every tile the path from a non-logic pin to general routing touches, node
+    // extents included: a PS7 pin node spans PSS tiles at several rows, and its
+    // exit to the fabric is far from where its wire ID's tile sits
+    dict<WireId, BoundingBox> source_boxes, sink_boxes;
+    void expand_by_node(WireId wire, BoundingBox &box) const;
     bool is_general_routing(WireId wire) const;
     void find_source_sink_locs();
 

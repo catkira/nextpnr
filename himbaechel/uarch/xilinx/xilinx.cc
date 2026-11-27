@@ -2099,13 +2099,42 @@ void XilinxImpl::index_control_sets()
 bool XilinxImpl::is_general_routing(WireId wire) const
 {
     IdString intent = ctx->getWireType(wire);
-    return !intent.in(id_INTENT_DEFAULT, id_NODE_DEDICATED, id_NODE_OPTDELAY, id_NODE_OUTPUT, id_NODE_INT_INTERFACE,
-                      id_PINFEED, id_INPUT, id_PADOUTPUT, id_PADINPUT, id_IOBINPUT, id_IOBOUTPUT, id_GENERIC,
-                      id_IOBIN2OUT, id_INTENT_SITE_WIRE, id_INTENT_SITE_GND);
+    const bool routing_intent =
+            !intent.in(id_INTENT_DEFAULT, id_NODE_DEDICATED, id_NODE_OPTDELAY, id_NODE_OUTPUT, id_NODE_INT_INTERFACE,
+                       id_PINFEED, id_INPUT, id_PADOUTPUT, id_PADINPUT, id_IOBINPUT, id_IOBOUTPUT, id_GENERIC,
+                       id_IOBIN2OUT, id_INTENT_SITE_WIRE, id_INTENT_SITE_GND);
+    if (!routing_intent)
+        return false;
+    // The PS7's PSS tiles carry wires with routing intents too, but they are not
+    // the fabric: stopping there put a PS7 pin's exit in its own tile, rows away
+    // from the interface tiles its route really takes
+    const std::string tile_type = IdString(chip_tile_info(ctx->chip_info, wire.tile).type_name).str(ctx);
+    return tile_type.compare(0, 3, "PSS") != 0;
+}
+
+void XilinxImpl::expand_by_node(WireId wire, BoundingBox &box) const
+{
+    for (WireId tile_wire : ctx->get_tile_wire_range(wire)) {
+        int x, y;
+        tile_xy(ctx->chip_info, tile_wire.tile, x, y);
+        box.x0 = std::min(box.x0, x);
+        box.y0 = std::min(box.y0, y);
+        box.x1 = std::max(box.x1, x);
+        box.y1 = std::max(box.y1, y);
+    }
 }
 
 void XilinxImpl::find_source_sink_locs()
 {
+    int missed_sinks = 0, missed_sources = 0;
+    dict<IdString, int> missed_by_type;
+    auto report_miss = [&](const char *what, NetInfo *ni, WireId wire, int &count) {
+        IdString type = what[1] == 'o' ? ni->driver.cell->type : IdString();
+        missed_by_type[type]++;
+        if (ctx->verbose && count < 10)
+            log_info("    no fabric location for the %s %s of net %s\n", what, ctx->nameOfWire(wire), ctx->nameOf(ni));
+        ++count;
+    };
     for (auto &net : ctx->nets) {
         NetInfo *ni = net.second.get();
         for (auto &usr : ni->users) {
@@ -2118,9 +2147,9 @@ void XilinxImpl::find_source_sink_locs()
             std::queue<WireId> visit;
             dict<WireId, WireId> backtrace;
             int iter = 0;
-            // as this is a best-effort optimisation to slightly improve routing,
-            // don't spend too long with a nice low iteration limit
-            const int iter_max = 500;
+            // A best-effort optimisation, so bounded; a pin of the PS7 reaches the
+            // fabric through PSS and interface tiles, further than a few hundred wires
+            const int iter_max = 20000;
             visit.push(sink);
             while (!visit.empty() && iter < iter_max) {
                 ++iter;
@@ -2130,13 +2159,17 @@ void XilinxImpl::find_source_sink_locs()
                     Loc loc(0, 0, 0);
                     tile_xy(ctx->chip_info, cursor.tile, loc.x, loc.y);
                     sink_locs[sink] = loc;
+                    BoundingBox box(loc.x, loc.y, loc.x, loc.y);
+                    expand_by_node(cursor, box);
 
                     while (backtrace.count(cursor)) {
                         cursor = backtrace.at(cursor);
+                        expand_by_node(cursor, box);
                         if (!sink_locs.count(cursor)) {
                             sink_locs[cursor] = loc;
                         }
                     }
+                    sink_boxes[sink] = box;
 
                     break;
                 }
@@ -2147,6 +2180,10 @@ void XilinxImpl::find_source_sink_locs()
                         visit.push(src);
                     }
                 }
+            }
+            if (!sink_locs.count(sink)) {
+                report_miss("sink", ni, sink, missed_sinks);
+                missed_by_type[usr.cell->type]++;
             }
         }
         auto &drv = ni->driver;
@@ -2175,13 +2212,17 @@ void XilinxImpl::find_source_sink_locs()
                     Loc loc(0, 0, 0);
                     tile_xy(ctx->chip_info, cursor.tile, loc.x, loc.y);
                     source_locs[source] = loc;
+                    BoundingBox box(loc.x, loc.y, loc.x, loc.y);
+                    expand_by_node(cursor, box);
 
                     while (backtrace.count(cursor)) {
                         cursor = backtrace.at(cursor);
+                        expand_by_node(cursor, box);
                         if (!source_locs.count(cursor)) {
                             source_locs[cursor] = loc;
                         }
                     }
+                    source_boxes[source] = box;
 
                     break;
                 }
@@ -2193,7 +2234,15 @@ void XilinxImpl::find_source_sink_locs()
                     }
                 }
             }
+            if (!source_locs.count(source))
+                report_miss("source", ni, source, missed_sources);
         }
+    }
+    if (ctx->verbose) {
+        log_info("    fabric locations: %d sources and %d sinks not found\n", missed_sources, missed_sinks);
+        for (auto &m : missed_by_type)
+            if (m.first != IdString())
+                log_info("        %s: %d\n", m.first.c_str(ctx), m.second);
     }
 }
 
@@ -2321,6 +2370,13 @@ BoundingBox XilinxImpl::getRouteBoundingBox(WireId src, WireId dst) const
     auto fnd_snk = sink_locs.find(dst);
     if (fnd_snk != sink_locs.end()) {
         expand(fnd_snk->second.x, fnd_snk->second.y);
+    }
+    for (auto *boxes : {&source_boxes, &sink_boxes}) {
+        auto fnd_box = boxes->find(boxes == &source_boxes ? src : dst);
+        if (fnd_box != boxes->end()) {
+            expand(fnd_box->second.x0, fnd_box->second.y0);
+            expand(fnd_box->second.x1, fnd_box->second.y1);
+        }
     }
     return {x0 - 2, y0 - 2, x1 + 2, y1 + 2};
 }

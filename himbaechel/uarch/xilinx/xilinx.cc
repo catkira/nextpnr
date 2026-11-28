@@ -95,6 +95,8 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("heap-ff-order", po::value<std::string>(),
                            "order of the flip-flops legalised after their drivers: rare-early (default: rare control "
                            "sets first, before the LUTs), rare (after the LUTs) or name");
+    specific.add_options()("static-ff-area", po::value<std::string>(),
+                           "static placer: flip-flop areas from bypass and control-set needs: on (default) or off");
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
@@ -1434,7 +1436,31 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
     }
     const bool lut_pairing = !ctx->args.options.count("lut-pairing") ||
                              ctx->args.options.at("lut-pairing").as<std::string>() != "off";
-    cfg.get_cell_area_override = [this, lut_pairing](Context *ctx, const CellInfo *ci) -> std::optional<StaticRect> {
+    // A flip-flop's real footprint: one fed from outside its slice takes one of the slice's four
+    // bypass pins, so two bels' worth; one of a control set with few flip-flops gets a slice
+    // of its own however few share it
+    const bool ff_area = !ctx->args.options.count("static-ff-area") ||
+                         ctx->args.options.at("static-ff-area").as<std::string>() != "off";
+    auto ctrl_set_size = std::make_shared<dict<int32_t, int>>();
+    if (ff_area)
+        for (auto &cell : ctx->cells)
+            if (cell.second->type == id_SLICE_FFX)
+                (*ctrl_set_size)[get_tags(cell.second.get())->ff.control_set]++;
+    cfg.get_cell_area_override = [this, lut_pairing, ff_area, ctrl_set_size](Context *ctx,
+                                                                             const CellInfo *ci) -> std::optional<StaticRect> {
+        if (ci->type == id_SLICE_FFX && ff_area) {
+            float area = 0.0875f;
+            const NetInfo *d = ci->getPort(id_D);
+            const bool fed_from_its_slice = ci->cluster != ClusterId();
+            if (!fed_from_its_slice && d != nullptr && d->driver.cell != nullptr)
+                area = 0.125f;
+            const int n = ctrl_set_size->count(get_tags(ci)->ff.control_set)
+                                  ? ctrl_set_size->at(get_tags(ci)->ff.control_set)
+                                  : 1;
+            if (n < 8)
+                area = std::max(area, 0.5f / n);
+            return {StaticRect(1.0f, area)};
+        }
         if (ci->type != id_SLICE_LUTX)
             return {};
         auto tags = get_tags(ci);

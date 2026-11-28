@@ -68,6 +68,12 @@ struct PlacerStaticCfg
     // Global placement ends at this logic overlap (or twice it, after 50 iterations without progress)
     float logic_overlap_target = 0.1;
     bool overlap_target_given = false; // on the command line, rather than the default
+    // Optional routability map (x y factor per bel-grid tile): logic cells are inflated by it once
+    // the overlap falls below 30%
+    std::string inflate_map;
+    // Or by the routing demand estimated from the placement (RUDY), up to 1 + rudy_inflate
+    float rudy_inflate = 0;
+    bool rudy_inflate_given = false;
     // Dark nodes (fixed charge where a group has no bels) for logic groups as well, and overlap
     // measured against each tile's own capacity
     bool dark_logic = false;

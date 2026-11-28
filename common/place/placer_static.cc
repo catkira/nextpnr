@@ -1313,6 +1313,94 @@ class StaticPlacer
     }
 
     std::vector<RealPair> best_pos;
+    bool inflated = false;
+    // Routability: estimate the routing demand (RUDY: each net's wirelength spread evenly over its
+    // bounding box), smooth it over a few tiles, and scale each logic cell's area by
+    // 1 + rudy_inflate * where its tile's demand falls between the median and the 99th
+    // percentile, so congested regions spread before legalisation
+    void inflate_from_rudy()
+    {
+        array2d<float> rudy;
+        rudy.reset(width, height, 0);
+        for (auto &net : nets) {
+            if (net.skip || net.ports.size() > 50)
+                continue;
+            compute_bounds(net, Axis::X, false);
+            compute_bounds(net, Axis::Y, false);
+            const int x0 = std::max(0, int(net.b0.x)), x1 = std::min(width - 1, int(net.b1.x));
+            const int y0 = std::max(0, int(net.b0.y)), y1 = std::min(height - 1, int(net.b1.y));
+            const float w = x1 - x0 + 1, h = y1 - y0 + 1;
+            const float dens = (w + h) / (w * h);
+            for (int x = x0; x <= x1; x++)
+                for (int y = y0; y <= y1; y++)
+                    rudy.at(x, y) += dens;
+        }
+        const int R = 3;
+        array2d<float> smooth;
+        smooth.reset(width, height, 0);
+        for (int x = 0; x < width; x++)
+            for (int y = 0; y < height; y++) {
+                float t = 0;
+                for (int dx = -R; dx <= R; dx++)
+                    for (int dy = -R; dy <= R; dy++)
+                        if (x + dx >= 0 && x + dx < width && y + dy >= 0 && y + dy < height)
+                            t += rudy.at(x + dx, y + dy);
+                smooth.at(x, y) = t;
+            }
+        std::vector<float> vals;
+        for (int x = 0; x < width; x++)
+            for (int y = 0; y < height; y++)
+                if (groups.at(0).loc_area.at(x, y) >= 0.5f)
+                    vals.push_back(smooth.at(x, y));
+        if (vals.empty())
+            return;
+        std::sort(vals.begin(), vals.end());
+        const float p50 = vals.at(vals.size() / 2), p99 = vals.at(size_t(0.99 * (vals.size() - 1)));
+        int n = 0;
+        double added = 0;
+        for (auto &mc : mcells) {
+            if (mc.is_fixed || mc.is_dark || mc.is_spacer || mc.group >= cfg.logic_groups)
+                continue;
+            const int x = std::max(0, std::min(width - 1, int(mc.pos.x)));
+            const int y = std::max(0, std::min(height - 1, int(mc.pos.y)));
+            const float t = std::max(0.0f, std::min(1.0f, (smooth.at(x, y) - p50) / std::max(1.0f, p99 - p50)));
+            const float factor = 1.0f + cfg.rudy_inflate * t;
+            if (factor <= 1.01f)
+                continue;
+            added += mc.rect.area() * (factor - 1);
+            mc.rect.h *= factor;
+            ++n;
+        }
+        log_info("Inflated %d logic cells by routing demand (%.0f area added)\n", n, added);
+    }
+    // Routability: scale the area of each logic cell by the factor the map gives the tile it is
+    // in now (lines: x y factor, bel grid), so congested regions spread before legalisation
+    void inflate_from_map()
+    {
+        dict<std::pair<int, int>, float> map;
+        std::ifstream in(cfg.inflate_map);
+        if (!in)
+            log_error("Cannot read %s\n", cfg.inflate_map.c_str());
+        int x, y;
+        float f;
+        while (in >> x >> y >> f)
+            map[{x, y}] = f;
+        int n = 0;
+        double added = 0;
+        for (int i = 0; i < int(mcells.size()); i++) {
+            auto &mc = mcells.at(i);
+            if (mc.is_fixed || mc.is_dark || mc.is_spacer || mc.group >= cfg.logic_groups)
+                continue;
+            Loc l = get_bel_loc(Loc(int(mc.pos.x), int(mc.pos.y), 0));
+            auto fnd = map.find({l.x, l.y});
+            if (fnd == map.end() || fnd->second <= 1.0f)
+                continue;
+            added += mc.rect.area() * (fnd->second - 1);
+            mc.rect.h *= fnd->second;
+            ++n;
+        }
+        log_info("Inflated %d logic cells from %s (%.0f area added)\n", n, cfg.inflate_map.c_str(), added);
+    }
     // Bel grid positions of the logic cells outside macros and of macro roots
     dict<IdString, std::pair<float, float>> logic_positions()
     {
@@ -1724,6 +1812,15 @@ class StaticPlacer
                     float logic_overlap = 0;
                     for (int i = 0; i < cfg.logic_groups; i++)
                         logic_overlap = std::max(logic_overlap, groups.at(i).overlap);
+                    if (!inflated && logic_overlap < 0.3 && (!cfg.inflate_map.empty() || cfg.rudy_inflate > 0)) {
+                        if (!cfg.inflate_map.empty())
+                            inflate_from_map();
+                        else
+                            inflate_from_rudy();
+                        inflated = true;
+                        best_overlap = 1.0;
+                        continue;
+                    }
                     if (logic_overlap < best_overlap) {
                         best_overlap = logic_overlap;
                         best_overlap_iter = iter;
@@ -1777,6 +1874,10 @@ PlacerStaticCfg::PlacerStaticCfg(Context *ctx)
     overlap_target_given = ctx->settings.count(ctx->id("placerStatic/overlapTarget")) != 0;
     logic_overlap_target = ctx->setting<float>("placerStatic/overlapTarget", 0.1f);
     dark_logic = ctx->setting<bool>("placerStatic/darkLogic", false);
+    rudy_inflate_given = ctx->settings.count(ctx->id("placerStatic/rudyInflate")) != 0;
+    rudy_inflate = ctx->setting<float>("placerStatic/rudyInflate", 0.0f);
+    if (ctx->settings.count(ctx->id("placerStatic/inflateMap")))
+        inflate_map = ctx->settings.at(ctx->id("placerStatic/inflateMap")).as_string();
     timing_driven = ctx->setting<bool>("timing_driven");
 
     hpwl_scale_x = 1;

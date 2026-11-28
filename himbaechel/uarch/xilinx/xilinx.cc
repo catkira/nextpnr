@@ -97,6 +97,8 @@ po::options_description XilinxImpl::getUArchOptions()
                            "sets first, before the LUTs), rare (after the LUTs) or name");
     specific.add_options()("static-ff-area", po::value<std::string>(),
                            "static placer: flip-flop areas from bypass and control-set needs: on (default) or off");
+    specific.add_options()("router-weights", po::value<std::string>(),
+                           "router2 congestion weights: alt (default; fixed present weight) or default (grows)");
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
@@ -1229,6 +1231,19 @@ void XilinxImpl::configureRouter2(Router2Cfg &cfg)
     cfg.bb_margin_y = 4;
     cfg.backwards_max_iter = 200;
     cfg.perf_profile = true;
+    // A present-congestion weight that grows every iteration (the generic default, +2 each)
+    // routes ante200_skynet down to a floor of a few thousand overused wires around
+    // iteration 10 and then diverges, on any placement; a fixed weight with a lower history
+    // weight (router2's alternate weights) converges, in more but shorter iterations.
+    // -o router-weights=default for the generic ones.
+    const bool generic_weights = ctx->args.options.count("router-weights") &&
+                                 ctx->args.options.at("router-weights").as<std::string>() == "default";
+    if (!generic_weights) {
+        cfg.init_curr_cong_weight = 5.0f;
+        cfg.hist_cong_weight = 0.5f;
+        cfg.curr_cong_mult = 0.0f;
+        cfg.estimate_weight = 1.0f;
+    }
 }
 
 void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
@@ -1364,6 +1379,9 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
     // with dark nodes, and legalise it with HeAP's legaliser, which knows about control sets
     cfg.dark_logic = true;
     cfg.heap_legalise = true;
+    // Spread the regions the routing will crowd (RUDY estimate), unless set on the command line
+    if (!cfg.rudy_inflate_given)
+        cfg.rudy_inflate = 0.6f;
     // Past about 15% overlap the density penalty keeps growing and the wirelength with it,
     // more on some seeds than on others; HeAP's legaliser takes it from there
     if (!cfg.overlap_target_given)

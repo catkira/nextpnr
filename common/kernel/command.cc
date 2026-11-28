@@ -395,6 +395,10 @@ po::options_description CommandHandler::getGeneralOptions()
     general.add_options()("placer-heap-positions", po::value<std::string>(),
                           "HeAP: legalise and refine the global placement in this file (cell x y) instead of placing");
     general.add_options()("placer-static-dark-logic", "static placer: dark nodes for logic groups too");
+    general.add_options()("placer-static-rudy", po::value<float>(),
+                          "static placer: inflate logic cells in congested regions by up to 1 + this (RUDY estimate)");
+    general.add_options()("placer-static-inflate", po::value<std::string>(),
+                          "static placer: inflate logic cells by this map (x y factor per tile) for routability");
     general.add_options()("placer-heap-no-ff-fill", "HeAP legaliser: no claim-and-fill of flip-flop slices");
     general.add_options()("placer-heap-fill-radius", po::value<int>(),
                           "HeAP legaliser: how far (x + 2y tiles) claim-and-fill pulls flip-flops from (default 16)");
@@ -582,6 +586,10 @@ void CommandHandler::setupContext(Context *ctx)
         ctx->settings[ctx->id("placerStatic/overlapTarget")] = std::to_string(vm["placer-static-overlap"].as<float>());
     if (vm.count("placer-heap-positions"))
         ctx->settings[ctx->id("placerHeap/positionsFile")] = vm["placer-heap-positions"].as<std::string>();
+    if (vm.count("placer-static-rudy"))
+        ctx->settings[ctx->id("placerStatic/rudyInflate")] = std::to_string(vm["placer-static-rudy"].as<float>());
+    if (vm.count("placer-static-inflate"))
+        ctx->settings[ctx->id("placerStatic/inflateMap")] = vm["placer-static-inflate"].as<std::string>();
     if (vm.count("placer-static-dark-logic"))
         ctx->settings[ctx->id("placerStatic/darkLogic")] = true;
     if (vm.count("placer-heap-no-ff-fill"))

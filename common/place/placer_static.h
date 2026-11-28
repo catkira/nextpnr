@@ -61,6 +61,18 @@ struct PlacerStaticCfg
     int hpwl_scale_x = 1;
     int hpwl_scale_y = 1;
     bool timing_driven = false;
+    // Optional: legalise (and refine) the logic from the global placement's positions
+    // (bel grid coordinates of cells outside macros and of macro roots) instead of the
+    // built-in greedy legaliser and placer1 refinement
+    std::function<bool(const dict<IdString, std::pair<float, float>> &)> legalise_logic;
+    // Global placement ends at this logic overlap (or twice it, after 50 iterations without progress)
+    float logic_overlap_target = 0.1;
+    // Dark nodes (fixed charge where a group has no bels) for logic groups as well, and overlap
+    // measured against each tile's own capacity
+    bool dark_logic = false;
+    // Legalise the logic with HeAP's legaliser and refine it with HeAP's refinement
+    // (Arch::place sets legalise_logic for this)
+    bool heap_legalise = false;
     // for calculating timing estimates based on distance
     // estimate = c + mx*dx + my * dy
     delay_t timing_c = 100, timing_mx = 100, timing_my = 100;

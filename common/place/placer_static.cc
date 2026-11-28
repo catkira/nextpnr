@@ -587,6 +587,8 @@ class StaticPlacer
                     // Compute an equivalent-area stacked rectange for cells in this cluster group.
                     // There are probably some ugly cases this handles badly.
                     StaticRect r = g.cell_area.at(ci->type);
+                    if (auto rect_override = cfg.get_cell_area_override(ctx, ci))
+                        r = *rect_override;
                     if (r.w > r.h) {
                         // Long and thin, "stack" vertically
                         // Compute height we add to stack
@@ -641,7 +643,10 @@ class StaticPlacer
     void insert_dark()
     {
         log_info("⌁ inserting dark nodes...\n");
-        for (int group = cfg.logic_groups; group < int(groups.size()); group++) {
+        // Logic groups too when asked: on a device whose logic has holes (xc7: block RAM, DSP and
+        // IO columns, clock rows, the Zynq PS) the density otherwise counts those as room
+        const int first_group = cfg.dark_logic ? 0 : cfg.logic_groups;
+        for (int group = first_group; group < int(groups.size()); group++) {
             const auto &cg = cfg.cell_groups.at(group);
             auto &g = groups.at(group);
             int dark_count = 0;
@@ -649,7 +654,8 @@ class StaticPlacer
                 if (tile.value > 0.5f)
                     continue;
                 StaticRect dark_area(1.0f, 1.0f - tile.value);
-                int cell_idx = add_cell(dark_area, group, RealPair(tile.x, tile.y), nullptr /*spacer*/);
+                // centred on the tile, as every other cell's position is
+                int cell_idx = add_cell(dark_area, group, RealPair(tile.x + 0.5f, tile.y + 0.5f), nullptr /*spacer*/);
                 mcells.at(cell_idx).is_dark = true;
                 ++dark_count;
             }
@@ -797,8 +803,10 @@ class StaticPlacer
             g.overlap = 0;
             float total_area = 0;
             for (auto tile : g.loc_area) {
-                // g.overlap += std::max<float>(0, g.conc_density.at(tile.x, tile.y) - tile.value);
-                g.overlap += std::max<float>(0, g.conc_density.at(tile.x, tile.y) - 1);
+                if (cfg.dark_logic && idx < cfg.logic_groups)
+                    g.overlap += std::max<float>(0, g.conc_density.at(tile.x, tile.y) - tile.value);
+                else
+                    g.overlap += std::max<float>(0, g.conc_density.at(tile.x, tile.y) - 1);
                 total_area += g.conc_density.at(tile.x, tile.y);
             }
             g.overlap /= std::max(1.0f, total_area);
@@ -1304,6 +1312,34 @@ class StaticPlacer
         tmg.run(false);
     }
 
+    std::vector<RealPair> best_pos;
+    // Bel grid positions of the logic cells outside macros and of macro roots
+    dict<IdString, std::pair<float, float>> logic_positions()
+    {
+        auto to_bel = [&](double p, const std::vector<int> &map) {
+            const int n = int(map.size());
+            const double c = std::max(0.0, std::min(p, double(n - 1)));
+            const int i = int(c);
+            const double f = c - i;
+            if (i + 1 >= n)
+                return float(map.at(n - 1));
+            return float(map.at(i) + f * (map.at(i + 1) - map.at(i)));
+        };
+        dict<IdString, std::pair<float, float>> result;
+        for (int i = 0; i < int(ccells.size()); i++) {
+            auto &mc = mcells.at(i);
+            auto &cc = ccells.at(i);
+            if (mc.group >= cfg.logic_groups || mc.is_fixed)
+                continue;
+            if (cc.macro_idx != -1 && i != macros.at(cc.macro_idx).root->udata)
+                continue;
+            // a macro is placed by the chunk holding its root
+            const CellInfo *cell = cc.macro_idx != -1 ? macros.at(cc.macro_idx).root : cc.base_cell;
+            result[cell->name] = {to_bel(mc.pos.x, place_x_to_bel_x), to_bel(mc.pos.y, place_y_to_bel_y)};
+        }
+        return result;
+    }
+
     void legalise_step(bool dsp_bram)
     {
         for (int i = 0; i < int(ccells.size()); i++) {
@@ -1691,8 +1727,28 @@ class StaticPlacer
                     if (logic_overlap < best_overlap) {
                         best_overlap = logic_overlap;
                         best_overlap_iter = iter;
+                        if (cfg.legalise_logic) {
+                            best_pos.resize(mcells.size());
+                            for (int i = 0; i < int(mcells.size()); i++)
+                                best_pos.at(i) = mcells.at(i).pos;
+                        }
                     }
-                    if (logic_overlap < 0.1 || (logic_overlap < 0.2 && iter > (best_overlap_iter + 50))) {
+                    const float target = cfg.logic_overlap_target;
+                    // With the HeAP legaliser: stop once the overlap has not improved for a while,
+                    // from the best positions (a density penalty that keeps growing can make it worse)
+                    const bool stalled = cfg.legalise_logic && iter > best_overlap_iter + 60;
+                    if (stalled) {
+                        for (int i = 0; i < int(mcells.size()); i++)
+                            mcells.at(i).pos = best_pos.at(i);
+                        logic_overlap = best_overlap;
+                    }
+                    if (stalled || logic_overlap < target ||
+                        (logic_overlap < 2 * target && iter > (best_overlap_iter + 50))) {
+                        if (cfg.legalise_logic) {
+                            log_info("Global placement done, logic overlap %.1f%%\n", 100 * logic_overlap);
+                            cfg.legalise_logic(logic_positions());
+                            return;
+                        }
                         legalise_step(false);
                         break;
                     }
@@ -1718,6 +1774,8 @@ bool placer_static(Context *ctx, PlacerStaticCfg cfg)
 
 PlacerStaticCfg::PlacerStaticCfg(Context *ctx)
 {
+    logic_overlap_target = ctx->setting<float>("placerStatic/overlapTarget", 0.1f);
+    dark_logic = ctx->setting<bool>("placerStatic/darkLogic", false);
     timing_driven = ctx->setting<bool>("timing_driven");
 
     hpwl_scale_x = 1;

@@ -388,6 +388,14 @@ po::options_description CommandHandler::getGeneralOptions()
 
 #if !defined(NPNR_DISABLE_THREADS)
     general.add_options()("parallel-refine", "use new experimental parallelised engine for placement refinement");
+    general.add_options()("placer-static-heap-legalise",
+                          "static placer: legalise the logic with HeAP's legaliser and refine with HeAP's refinement");
+    general.add_options()("placer-static-overlap", po::value<float>(),
+                          "static placer: logic overlap at which global placement ends (default 0.1)");
+    general.add_options()("placer-heap-positions", po::value<std::string>(),
+                          "HeAP: legalise and refine the global placement in this file (cell x y) instead of placing");
+    general.add_options()("placer-static-dark-logic", "static placer: dark nodes for logic groups too");
+    general.add_options()("placer-heap-no-ff-fill", "HeAP legaliser: no claim-and-fill of flip-flop slices");
     general.add_options()("parallel-refine-no-median",
                           "parallel refinement: skip the moves of each cell to the optimum of its nets");
 #endif
@@ -566,6 +574,16 @@ void CommandHandler::setupContext(Context *ctx)
 
     if (vm.count("parallel-refine"))
         ctx->settings[ctx->id("placerHeap/parallelRefine")] = true;
+    if (vm.count("placer-static-heap-legalise"))
+        ctx->settings[ctx->id("placerStatic/heapLegalise")] = true;
+    if (vm.count("placer-static-overlap"))
+        ctx->settings[ctx->id("placerStatic/overlapTarget")] = std::to_string(vm["placer-static-overlap"].as<float>());
+    if (vm.count("placer-heap-positions"))
+        ctx->settings[ctx->id("placerHeap/positionsFile")] = vm["placer-heap-positions"].as<std::string>();
+    if (vm.count("placer-static-dark-logic"))
+        ctx->settings[ctx->id("placerStatic/darkLogic")] = true;
+    if (vm.count("placer-heap-no-ff-fill"))
+        ctx->settings[ctx->id("placerHeap/ffFill")] = false;
     if (vm.count("parallel-refine-no-median"))
         ctx->settings[ctx->id("placer/medianMoves")] = false;
 

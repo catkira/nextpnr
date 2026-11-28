@@ -286,7 +286,19 @@ bool Arch::place()
     } else if (placer == "static") {
         PlacerStaticCfg cfg(getCtx());
         uarch->configurePlacerStatic(cfg);
-        retVal = placer_static(getCtx(), cfg);
+        if (cfg.heap_legalise || bool_or_default(settings, id("placerStatic/heapLegalise"), false)) {
+            PlacerHeapCfg heap_cfg(getCtx());
+            uarch->configurePlacerHeap(heap_cfg);
+            heap_cfg.ioBufTypes.insert(id("GENERIC_IOB"));
+            cfg.legalise_logic = [this, heap_cfg, &retVal](const dict<IdString, std::pair<float, float>> &pos) {
+                retVal = placer_heap_legalise(getCtx(), heap_cfg, pos);
+                return retVal;
+            };
+        }
+        if (!placer_static(getCtx(), cfg))
+            retVal = false;
+        else if (!cfg.legalise_logic)
+            retVal = true;
     } else if (placer == "sa") {
         retVal = placer1(getCtx(), Placer1Cfg(getCtx()));
     } else {

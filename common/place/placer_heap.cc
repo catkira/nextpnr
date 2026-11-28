@@ -176,6 +176,22 @@ class HeAPPlacer
 
     bool place()
     {
+        const IdString positions_key = ctx->id("placerHeap/positionsFile");
+        const std::string positions_file =
+                ctx->settings.count(positions_key) ? ctx->settings.at(positions_key).as_string() : std::string();
+        if (!positions_file.empty()) {
+            // Legalise a given global placement instead (lines: cell x y, bel grid)
+            dict<IdString, std::pair<float, float>> positions;
+            std::ifstream in(positions_file);
+            if (!in)
+                log_error("Cannot read %s\n", positions_file.c_str());
+            std::string name;
+            float x, y;
+            while (in >> name >> x >> y)
+                positions[ctx->id(name)] = {x, y};
+            log_info("Read %d positions from %s\n", int(positions.size()), positions_file.c_str());
+            return legalise_from(positions);
+        }
         auto startt = std::chrono::high_resolution_clock::now();
 
         std::unique_lock<Context> lock{*ctx};
@@ -357,6 +373,73 @@ class HeAPPlacer
             ctx->bindBel(bel, cell, strength);
         }
 
+        return finish(startt, lock);
+    }
+
+    // Legalise a placement another (global) placer made: each cell outside a cluster and
+    // each cluster root starts at the given position (bel grid coordinates), then the
+    // strict legaliser and the refinement run as after HeAP's own iterations.
+    bool legalise_from(const dict<IdString, std::pair<float, float>> &positions)
+    {
+        auto startt = std::chrono::high_resolution_clock::now();
+        std::unique_lock<Context> lock{*ctx};
+        place_constraints();
+        build_fast_bels();
+        alloc_control_sets();
+        seed_placement();
+        int given = 0;
+        for (auto cell : place_cells) {
+            auto fnd = positions.find(cell->name);
+            if (fnd == positions.end())
+                continue;
+            auto &cl = cell_locs.at(cell->name);
+            cl.rawx = fnd->second.first;
+            cl.rawy = fnd->second.second;
+            cl.x = std::min(max_x, std::max(0, int(cl.rawx + 0.5)));
+            cl.y = std::min(max_y, std::max(0, int(cl.rawy + 0.5)));
+            ++given;
+        }
+        log_info("Legalising %d cells from the global placement (%d given)...\n", int(place_cells.size()), given);
+        if (ctx->verbose) {
+            dict<IdString, int> missing;
+            for (auto cell : place_cells)
+                if (!positions.count(cell->name))
+                    missing[cell->type]++;
+            for (auto &m : missing)
+                log_info("    no position: %d %s\n", m.second, m.first.c_str(ctx));
+        }
+        update_all_chains();
+        log_info("Global placement wirelen = %d\n", int(total_hpwl()));
+        setup_solve_cells();
+        iter = std::numeric_limits<int>::max() / 2; // last entries of iteration schedules
+        if (!legalise_placement_strict(false))
+            log_error("Legalisation failed\n");
+        update_all_chains();
+        log_info("Legal wirelen = %d\n", int(total_hpwl()));
+        if (ctx->verbose) {
+            dict<IdString, std::array<int, 6>> hist;
+            for (auto cell : place_cells) {
+                auto fnd = positions.find(cell->name);
+                if (fnd == positions.end() || cell->bel == BelId())
+                    continue;
+                Loc l = ctx->getBelLocation(cell->bel);
+                int d = int(cfg.hpwl_scale_x * std::abs(l.x - fnd->second.first) +
+                            cfg.hpwl_scale_y * std::abs(l.y - fnd->second.second));
+                auto &h = hist[cell->cluster != ClusterId() ? ctx->id(cell->type.str(ctx) + "(cluster)") : cell->type];
+                h[d <= 2 ? 0 : d <= 8 ? 1 : d <= 32 ? 2 : 3]++;
+                h[4] += d;
+                h[5]++;
+            }
+            for (auto &h : hist)
+                log_info("    displacement %-26s <=2 %6d <=8 %6d <=32 %6d >32 %6d mean %.1f\n", h.first.c_str(ctx),
+                         h.second[0], h.second[1], h.second[2], h.second[3],
+                         double(h.second[4]) / std::max(1, h.second[5]));
+        }
+        return finish(startt, lock);
+    }
+
+    bool finish(std::chrono::high_resolution_clock::time_point startt, std::unique_lock<Context> &lock)
+    {
         // Find and display all errors to help in finding the root cause of issues
         unsigned num_errors = 0;
         for (auto &cell : ctx->cells) {
@@ -1164,6 +1247,10 @@ class HeAPPlacer
                 remaining.emplace(p->chain_size[cell->name] * p->cfg.get_cell_legalisation_weight(ctx, cell),
                                   cell->name);
             }
+            target_xy.clear();
+            for (auto cell : p->solve_cells)
+                target_xy[cell->name] = {p->cell_locs.at(cell->name).x, p->cell_locs.at(cell->name).y};
+            build_fill_index();
             ripup_radius = 2;
             chain_ripup_radius = std::max(p->max_x, p->max_y); // only ripup chains as last resort
             total_iters = 0;
@@ -1195,6 +1282,9 @@ class HeAPPlacer
             }
             auto endt = std::chrono::high_resolution_clock::now();
             p->sl_time += std::chrono::duration<float>(endt - startt).count();
+            if (ctx->verbose) {
+                log_info("      %d flip-flops filled into opened slices\n", fills);
+            }
             return true;
         }
         void legalise_cell(CellInfo *ci)
@@ -1286,6 +1376,8 @@ class HeAPPlacer
             // nearest first instead; the random search (and its rip-up) remains the
             // fallback when no tile has room.
             if (ci->cluster == ClusterId() && place_single_nearest(ci))
+                return;
+            if (ci->cluster != ClusterId() && place_cluster_nearest(ci))
                 return;
 
             // A sparse bel type (block RAM, DSP: a few hundred bels in a handful of
@@ -1475,12 +1567,20 @@ class HeAPPlacer
                 return claim;
             };
             auto commit = [&](BelId bel) {
+                Loc bel_loc = ctx->getBelLocation(bel);
+                bool opens_group = false;
+                if (ctrl_set != -1 && fill_enabled) {
+                    const auto &tile = p->control_sets.at(bel_loc.x, bel_loc.y);
+                    auto group = p->z_to_ctrl_set.find(bel_loc.z);
+                    opens_group = !tile.empty() && group != p->z_to_ctrl_set.end() && tile.at(group->second).count == 0;
+                }
                 ctx->bindBel(bel, ci, STRENGTH_WEAK);
                 p->bind_ctrl_set(bel, ci->name);
-                Loc bel_loc = ctx->getBelLocation(bel);
                 p->cell_locs[ci->name].x = bel_loc.x;
                 p->cell_locs[ci->name].y = bel_loc.y;
                 placed = true;
+                if (opens_group)
+                    fill_group(bel_loc, ctrl_set);
                 return true;
             };
             // Scan the whole die while that finds room. Once a full scan for this kind
@@ -1543,6 +1643,146 @@ class HeAPPlacer
                 return commit(claim);
             if (full_scan)
                 full_scan_failed.insert(kind);
+            return false;
+        }
+
+        // Claim and fill: a flip-flop that opens a slice's control-set group pulls the nearest
+        // unplaced single flip-flops of its control set (targets within fill_radius) into that
+        // group's other bels, so flip-flops of one set share slices before other sets take the
+        // neighbourhood.
+        bool fill_enabled = p->ctx->setting<bool>("placerHeap/ffFill", true);
+        static constexpr int fill_radius = 8, fill_bucket_x = 8, fill_bucket_y = 4;
+        dict<std::tuple<int32_t, int, int>, std::vector<CellInfo *>> fill_index;
+        void build_fill_index()
+        {
+            fill_index.clear();
+            if (!fill_enabled || p->cfg.ff_bel_bucket == BelBucketId() || p->cfg.disableCtrlSet)
+                return;
+            for (auto cell : p->solve_cells) {
+                if (cell->cluster != ClusterId() || ctx->getBelBucketForCellType(cell->type) != p->cfg.ff_bel_bucket ||
+                    !p->cell_ctrl_set.count(cell->name))
+                    continue;
+                const auto &cl = p->cell_locs.at(cell->name);
+                fill_index[std::make_tuple(p->cell_ctrl_set.at(cell->name), cl.x / fill_bucket_x,
+                                           cl.y / fill_bucket_y)]
+                        .push_back(cell);
+            }
+        }
+        void fill_group(Loc at, int32_t ctrl_set)
+        {
+            const int group = p->z_to_ctrl_set.at(at.z);
+            const int sx = p->cfg.hpwl_scale_x, sy = p->cfg.hpwl_scale_y;
+            std::vector<std::pair<int, CellInfo *>> cands;
+            for (int bx = at.x / fill_bucket_x - 1; bx <= at.x / fill_bucket_x + 1; bx++)
+                for (int by = at.y / fill_bucket_y - 2; by <= at.y / fill_bucket_y + 2; by++) {
+                    auto fnd = fill_index.find(std::make_tuple(ctrl_set, bx, by));
+                    if (fnd == fill_index.end())
+                        continue;
+                    for (auto cell : fnd->second) {
+                        if (cell->bel != BelId() || !target_xy.count(cell->name))
+                            continue;
+                        const auto &t = target_xy.at(cell->name);
+                        const int d = sx * std::abs(t.first - at.x) + sy * std::abs(t.second - at.y);
+                        if (d <= fill_radius)
+                            cands.emplace_back(d, cell);
+                    }
+                }
+            std::sort(cands.begin(), cands.end(), [](const std::pair<int, CellInfo *> &a,
+                                                     const std::pair<int, CellInfo *> &b) { return a.first < b.first; });
+            for (auto &c : cands) {
+                CellInfo *ff = c.second;
+                if (ff->bel != BelId())
+                    continue;
+                bool group_has_room = false;
+                for (BelId bel : fb->at(at.x).at(at.y)) {
+                    const Loc l = ctx->getBelLocation(bel);
+                    auto g = p->z_to_ctrl_set.find(l.z);
+                    if (g == p->z_to_ctrl_set.end() || g->second != group || !ctx->checkBelAvail(bel) ||
+                        !ff->testRegion(bel))
+                        continue;
+                    group_has_room = true;
+                    ctx->bindBel(bel, ff, STRENGTH_WEAK);
+                    if (!ctx->isBelLocationValid(bel)) {
+                        ctx->unbindBel(bel);
+                        continue;
+                    }
+                    p->bind_ctrl_set(bel, ff->name);
+                    p->cell_locs[ff->name].x = l.x;
+                    p->cell_locs[ff->name].y = l.y;
+                    ++fills;
+                    break;
+                }
+                if (!group_has_room)
+                    break;
+            }
+        }
+        int fills = 0;
+
+        // Positions the cells had when this legalisation started
+        dict<IdString, std::pair<int, int>> target_xy;
+
+        // A cluster at the nearest root bel where all of its cells fit on free bels, legally,
+        // within cluster_scan_dist; none ripped up
+        static constexpr int cluster_scan_dist = 64;
+        bool place_cluster_nearest(CellInfo *ci)
+        {
+            const int cx = p->cell_locs.at(ci->name).x, cy = p->cell_locs.at(ci->name).y;
+            const int sx = p->cfg.hpwl_scale_x, sy = p->cfg.hpwl_scale_y;
+            const int32_t ctrl_set = p->get_cluster_control_set(ci->cluster);
+            std::vector<std::pair<CellInfo *, BelId>> targets;
+            auto try_root = [&](BelId root_bel) {
+                targets.clear();
+                if (!ctx->getClusterPlacement(ci->cluster, root_bel, targets))
+                    return false;
+                for (auto &t : targets) {
+                    if (!ctx->checkBelAvail(t.second) || !t.first->testRegion(t.second))
+                        return false;
+                    if (ctrl_set != -1 && !p->test_ctrl_set(t.second, t.first->name))
+                        return false;
+                }
+                for (auto &t : targets)
+                    ctx->bindBel(t.second, t.first, STRENGTH_STRONG);
+                bool legal = true;
+                for (auto &t : targets)
+                    if (!ctx->isBelLocationValid(t.second)) {
+                        legal = false;
+                        break;
+                    }
+                if (!legal) {
+                    for (auto &t : targets)
+                        ctx->unbindBel(t.second);
+                    return false;
+                }
+                for (auto &t : targets) {
+                    Loc loc = ctx->getBelLocation(t.second);
+                    p->cell_locs[t.first->name].x = loc.x;
+                    p->cell_locs[t.first->name].y = loc.y;
+                    p->bind_ctrl_set(t.second, t.first->name);
+                }
+                placed = true;
+                return true;
+            };
+            auto visit = [&](int x, int y) {
+                if (x < 0 || y < 0 || x > p->max_x || y > p->max_y)
+                    return false;
+                if (x >= int(fb->size()) || y >= int(fb->at(x).size()))
+                    return false;
+                for (BelId bel : fb->at(x).at(y))
+                    if (try_root(bel))
+                        return true;
+                return false;
+            };
+            for (int d = 0; d <= cluster_scan_dist; d++) {
+                for (int ady = 0; ady * sy <= d; ady++) {
+                    const int rem = d - ady * sy;
+                    if (rem % sx != 0)
+                        continue;
+                    const int adx = rem / sx;
+                    if (visit(cx + adx, cy + ady) || (adx != 0 && visit(cx - adx, cy + ady)) ||
+                        (ady != 0 && visit(cx + adx, cy - ady)) || (adx != 0 && ady != 0 && visit(cx - adx, cy - ady)))
+                        return true;
+                }
+            }
             return false;
         }
 
@@ -2580,6 +2820,11 @@ class HeAPPlacer
     cell_udata_t dont_solve = std::numeric_limits<cell_udata_t>::max();
 };
 int HeAPPlacer::CutSpreader::seq = 0;
+
+bool placer_heap_legalise(Context *ctx, PlacerHeapCfg cfg, const dict<IdString, std::pair<float, float>> &positions)
+{
+    return HeAPPlacer(ctx, cfg).legalise_from(positions);
+}
 
 bool placer_heap(Context *ctx, PlacerHeapCfg cfg) { return HeAPPlacer(ctx, cfg).place(); }
 

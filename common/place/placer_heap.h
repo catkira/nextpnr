@@ -108,5 +108,9 @@ struct PlacerHeapCfg
 };
 
 extern bool placer_heap(Context *ctx, PlacerHeapCfg cfg);
+// Legalise and refine a global placement: positions (bel grid) of cells outside clusters and of
+// cluster roots
+extern bool placer_heap_legalise(Context *ctx, PlacerHeapCfg cfg,
+                                 const dict<IdString, std::pair<float, float>> &positions);
 NEXTPNR_NAMESPACE_END
 #endif

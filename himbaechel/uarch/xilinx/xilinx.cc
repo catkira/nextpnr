@@ -1330,8 +1330,14 @@ void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
 
 void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
 {
-    cfg.hpwl_scale_x = 2;
+    // The static placer's grid leaves out the columns without bels (the switch boxes), so
+    // a step costs about the same either way there
+    cfg.hpwl_scale_x = 1;
     cfg.hpwl_scale_y = 1;
+    // The logic has holes (block RAM, DSP and IO columns, clock rows, the Zynq PS): keep it out
+    // with dark nodes, and legalise it with HeAP's legaliser, which knows about control sets
+    cfg.dark_logic = true;
+    cfg.heap_legalise = true;
 
     cfg.glbBufTypes.insert(id_PSEUDO_GND);
     cfg.glbBufTypes.insert(id_PSEUDO_VCC);
@@ -1398,14 +1404,23 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
         comb.bel_area[id_DSP48E1_DSP48E1] = StaticRect(1.0f, 3.0f);
         comb.spacer_rect = StaticRect(1.0f, 3.0f);
     }
-    cfg.get_cell_area_override = [this](Context *ctx, const CellInfo *ci) -> std::optional<StaticRect> {
+    const bool lut_pairing = !ctx->args.options.count("lut-pairing") ||
+                             ctx->args.options.at("lut-pairing").as<std::string>() != "off";
+    cfg.get_cell_area_override = [this, lut_pairing](Context *ctx, const CellInfo *ci) -> std::optional<StaticRect> {
         if (ci->type != id_SLICE_LUTX)
             return {};
         auto tags = get_tags(ci);
+        // Two LUTs the packer paired share one site: half each
+        if (ci->cluster != ClusterId() && ctx->getClusterRootCell(ci->cluster)->type == id_SLICE_LUTX &&
+            !tags->lut.is_memory)
+            return {StaticRect(1.0f, 0.0625f)};
         if (tags->lut.is_memory ||
             (ci->cluster != ClusterId() && ctx->getClusterRootCell(ci->cluster)->type == id_CARRY4)) {
             // macro LUTs use either a half or whole LUT, always
             return {(tags->lut.input_count == 6) ? StaticRect(1.0f, 0.125f) : StaticRect(1.0f, 0.0625f)};
+        } else if (lut_pairing) {
+            // pre-placement pairing has paired what shares inputs; a LUT left alone takes its site
+            return {StaticRect(1.0f, 0.125f)};
         } else {
             switch (tags->lut.input_count) { // sliding scale, smaller LUTs pack better
             case 6:

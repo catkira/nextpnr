@@ -396,6 +396,8 @@ po::options_description CommandHandler::getGeneralOptions()
                           "HeAP: legalise and refine the global placement in this file (cell x y) instead of placing");
     general.add_options()("placer-static-dark-logic", "static placer: dark nodes for logic groups too");
     general.add_options()("placer-heap-no-ff-fill", "HeAP legaliser: no claim-and-fill of flip-flop slices");
+    general.add_options()("placer-heap-fill-radius", po::value<int>(),
+                          "HeAP legaliser: how far (x + 2y tiles) claim-and-fill pulls flip-flops from (default 16)");
     general.add_options()("parallel-refine-no-median",
                           "parallel refinement: skip the moves of each cell to the optimum of its nets");
 #endif
@@ -584,6 +586,8 @@ void CommandHandler::setupContext(Context *ctx)
         ctx->settings[ctx->id("placerStatic/darkLogic")] = true;
     if (vm.count("placer-heap-no-ff-fill"))
         ctx->settings[ctx->id("placerHeap/ffFill")] = false;
+    if (vm.count("placer-heap-fill-radius"))
+        ctx->settings[ctx->id("placerHeap/fillRadius")] = vm["placer-heap-fill-radius"].as<int>();
     if (vm.count("parallel-refine-no-median"))
         ctx->settings[ctx->id("placer/medianMoves")] = false;
 

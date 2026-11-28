@@ -1651,7 +1651,8 @@ class HeAPPlacer
         // group's other bels, so flip-flops of one set share slices before other sets take the
         // neighbourhood.
         bool fill_enabled = p->ctx->setting<bool>("placerHeap/ffFill", true);
-        static constexpr int fill_radius = 8, fill_bucket_x = 8, fill_bucket_y = 4;
+        const int fill_radius = p->ctx->setting<int>("placerHeap/fillRadius", 16);
+        static constexpr int fill_bucket_x = 8, fill_bucket_y = 4;
         dict<std::tuple<int32_t, int, int>, std::vector<CellInfo *>> fill_index;
         void build_fill_index()
         {
@@ -1673,8 +1674,9 @@ class HeAPPlacer
             const int group = p->z_to_ctrl_set.at(at.z);
             const int sx = p->cfg.hpwl_scale_x, sy = p->cfg.hpwl_scale_y;
             std::vector<std::pair<int, CellInfo *>> cands;
-            for (int bx = at.x / fill_bucket_x - 1; bx <= at.x / fill_bucket_x + 1; bx++)
-                for (int by = at.y / fill_bucket_y - 2; by <= at.y / fill_bucket_y + 2; by++) {
+            const int rbx = fill_radius / fill_bucket_x + 1, rby = fill_radius / (2 * fill_bucket_y) + 1;
+            for (int bx = at.x / fill_bucket_x - rbx; bx <= at.x / fill_bucket_x + rbx; bx++)
+                for (int by = at.y / fill_bucket_y - rby; by <= at.y / fill_bucket_y + rby; by++) {
                     auto fnd = fill_index.find(std::make_tuple(ctrl_set, bx, by));
                     if (fnd == fill_index.end())
                         continue;

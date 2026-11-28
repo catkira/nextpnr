@@ -67,6 +67,7 @@ struct PlacerStaticCfg
     std::function<bool(const dict<IdString, std::pair<float, float>> &)> legalise_logic;
     // Global placement ends at this logic overlap (or twice it, after 50 iterations without progress)
     float logic_overlap_target = 0.1;
+    bool overlap_target_given = false; // on the command line, rather than the default
     // Dark nodes (fixed charge where a group has no bels) for logic groups as well, and overlap
     // measured against each tile's own capacity
     bool dark_logic = false;

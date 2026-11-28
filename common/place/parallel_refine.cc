@@ -416,6 +416,54 @@ struct ThreadState : DetailPlacerThreadState
         return taken;
     }
 
+    static constexpr int free_near_radius = 6, free_near_tries = 8;
+    bool try_free_near(CellInfo *cell, int tx, int ty)
+    {
+        FastBels::FastBelsData *bel_data;
+        g.bels.getBelsForCellType(cell->type, &bel_data);
+        const int sx = g.cfg.hpwl_scale_x, sy = g.cfg.hpwl_scale_y;
+        const Loc cur = ctx->getBelLocation(cell->bel);
+        const int cur_d = sx * std::abs(cur.x - tx) + sy * std::abs(cur.y - ty);
+        int tries = 0;
+        for (int d = 0; d <= std::min(free_near_radius, cur_d - 1); d++) {
+            for (int ady = 0; ady * sy <= d; ady++) {
+                const int rem = d - ady * sy;
+                if (rem % sx != 0)
+                    continue;
+                const int adx = rem / sx;
+                const int xs[2] = {tx + adx, tx - adx}, ys[2] = {ty + ady, ty - ady};
+                for (int i = 0; i < (adx != 0 ? 2 : 1); i++)
+                    for (int j = 0; j < (ady != 0 ? 2 : 1); j++) {
+                        const int x = xs[i], y = ys[j];
+                        if (x < p.x0 || x > p.x1 || y < p.y0 || y > p.y1 || x >= int(bel_data->size()) ||
+                            y >= int(bel_data->at(x).size()))
+                            continue;
+                        for (BelId bel : bel_data->at(x).at(y)) {
+                            if (bel == cell->bel || !cell->testRegion(bel))
+                                continue;
+                            bool avail;
+                            {
+#if !defined(NPNR_DISABLE_THREADS)
+                                std::shared_lock<std::shared_timed_mutex> l(g.archapi_mutex);
+#endif
+                                avail = ctx->checkBelAvail(bel);
+                            }
+                            if (!avail)
+                                continue;
+                            ++n_move;
+                            if (single_cell_swap(cell, bel)) {
+                                ++n_accept;
+                                return true;
+                            }
+                            if (++tries >= free_near_tries)
+                                return false;
+                        }
+                    }
+            }
+        }
+        return false;
+    }
+
     // Move each single cell to the optimum of its nets (or swap it with the cell there).
     // The random moves only search a few tiles around a cell, so one left far from all of
     // its connections by legalisation stays there without this.
@@ -429,6 +477,10 @@ struct ThreadState : DetailPlacerThreadState
                 continue;
             Loc cur = ctx->getBelLocation(cell->bel);
             if (std::abs(cur.x - tx) + std::abs(cur.y - ty) <= 1)
+                continue;
+            // the nearest free bels around the optimum first (most moves into a dense slice
+            // fail on legality, so try several), then a swap with whatever is there
+            if (try_free_near(cell, tx, ty))
                 continue;
             BelId bel = bel_near(cell, tx, ty);
             if (bel == BelId())

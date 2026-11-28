@@ -92,6 +92,9 @@ po::options_description XilinxImpl::getUArchOptions()
                            "driving it where it fits: on (default) or off");
     specific.add_options()("heap-lut-area", po::value<std::string>(),
                            "LUT bels a LUT alone on its site counts for in HeAP's spreader (default 2)");
+    specific.add_options()("heap-ff-order", po::value<std::string>(),
+                           "order of the flip-flops legalised after their drivers: rare-early (default: rare control "
+                           "sets first, before the LUTs), rare (after the LUTs) or name");
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
@@ -1294,22 +1297,43 @@ void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
             }
         };
     }
-    cfg.get_cell_legalisation_weight = [this, ff_follow](Context *, CellInfo *ci) {
+    // Flip-flops of rare control sets before those of common ones: each needs a slice of its
+    // own near its target, and the common sets have slices to spare
+    const std::string ff_order =
+            ctx->args.options.count("heap-ff-order") ? ctx->args.options.at("heap-ff-order").as<std::string>()
+                                                     : "rare-early";
+    const bool ff_rare_first = ff_order == "rare" || ff_order == "rare-early";
+    // rare-early: the rare sets even before the LUTs
+    const int ff_base = ff_order == "rare-early" ? 1000 : 0;
+    auto ctrl_set_size = std::make_shared<dict<int32_t, int>>();
+    if (ff_rare_first)
+        for (auto &cell : ctx->cells)
+            if (cell.second->type == id_SLICE_FFX)
+                (*ctrl_set_size)[get_tags(cell.second.get())->ff.control_set]++;
+    // weights in thousands, so that flip-flops can be ordered below the LUTs
+    cfg.get_cell_legalisation_weight = [this, ff_follow, ff_rare_first, ff_base, ctrl_set_size](Context *,
+                                                                                                CellInfo *ci) {
         // Flip-flops last: the LUTs and carries driving them are placed by then
-        if (ff_follow && ci->type == id_SLICE_FFX && ci->cluster == ClusterId())
-            return 0;
+        if (ff_follow && ci->type == id_SLICE_FFX && ci->cluster == ClusterId()) {
+            if (!ff_rare_first)
+                return 0;
+            const int n = ctrl_set_size->count(get_tags(ci)->ff.control_set)
+                                  ? ctrl_set_size->at(get_tags(ci)->ff.control_set)
+                                  : 1;
+            return ff_base + 999 - std::min(999, n);
+        }
         // A RAMB36 needs a block RAM tile with both RAMB18 halves free, and the
         // legaliser rips up only the cell on the bel it tries, never a RAMB18 in
         // the same tile. Placed in any order, RAMB18s spread one per tile and can
         // leave fewer whole tiles than RAMB36s, which then rip each other up for
         // good. Placing RAMB36s first leaves RAMB18s the rest, two to a tile.
         if (ci->type == id_RAMB36E1_RAMB36E1)
-            return 2;
+            return 2000;
         if (ci->type != id_SLICE_LUTX)
-            return 1;
+            return 1000;
         auto tags = get_tags(ci);
         // Place memory first, because they require entire SLICEMs
-        return tags->lut.is_memory ? 100 : 1;
+        return tags->lut.is_memory ? 100000 : 1000;
     };
 
     cfg.ff_bel_bucket = id_SLICE_FFX;
@@ -1338,6 +1362,10 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
     // with dark nodes, and legalise it with HeAP's legaliser, which knows about control sets
     cfg.dark_logic = true;
     cfg.heap_legalise = true;
+    // Past about 15% overlap the density penalty keeps growing and the wirelength with it,
+    // more on some seeds than on others; HeAP's legaliser takes it from there
+    if (!cfg.overlap_target_given)
+        cfg.logic_overlap_target = 0.15f;
 
     cfg.glbBufTypes.insert(id_PSEUDO_GND);
     cfg.glbBufTypes.insert(id_PSEUDO_VCC);

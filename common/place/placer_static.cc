@@ -1774,6 +1774,7 @@ bool placer_static(Context *ctx, PlacerStaticCfg cfg)
 
 PlacerStaticCfg::PlacerStaticCfg(Context *ctx)
 {
+    overlap_target_given = ctx->settings.count(ctx->id("placerStatic/overlapTarget")) != 0;
     logic_overlap_target = ctx->setting<float>("placerStatic/overlapTarget", 0.1f);
     dark_logic = ctx->setting<bool>("placerStatic/darkLogic", false);
     timing_driven = ctx->setting<bool>("timing_driven");

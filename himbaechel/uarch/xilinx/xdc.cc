@@ -419,6 +419,45 @@ void XilinxImpl::parse_xdc(const std::string &filename)
                     c->attrs[id_prop] = std::string(pair.second);
                     if (pair.first == "PACKAGE_PIN")
                         c->attrs[id_LOC] = std::string(pair.second);
+                    // PULLUP, PULLDOWN and KEEPER true are Vivado's older spelling of PULLTYPE: the
+                    // bitstream writer reads only PULLTYPE, so `set_property PULLUP true` left the pin
+                    // floating (an Ethernet PHY's reset line, whose pull-up held the PHY out of reset)
+                    const std::string property = boost::algorithm::to_upper_copy(pair.first);
+                    const bool is_a_legacy_pull = property == "PULLUP" || property == "PULLDOWN" || property == "KEEPER";
+                    if (is_a_legacy_pull) {
+                        const std::string value = boost::algorithm::to_upper_copy(pair.second);
+                        const bool is_on = value == "TRUE" || value == "1" || value == "YES";
+                        const bool is_off = value == "FALSE" || value == "0" || value == "NO";
+                        if (!is_on && !is_off) {
+                            log_nonfatal_error("%s '%s' is not a boolean (on line %d)\n", pair.first.c_str(),
+                                               pair.second.c_str(), lineno);
+                            num_errors++;
+                        }
+                        auto pulltype = c->attrs.find(id_PULLTYPE);
+                        const bool contradicts = is_on && pulltype != c->attrs.end() &&
+                                                 boost::algorithm::to_upper_copy(pulltype->second.as_string()) != property;
+                        if (contradicts) {
+                            log_nonfatal_error("%s true contradicts PULLTYPE %s on cell '%s' (on line %d)\n",
+                                               pair.first.c_str(), pulltype->second.as_string().c_str(),
+                                               c->name.c_str(ctx), lineno);
+                            num_errors++;
+                        }
+                        if (is_on)
+                            c->attrs[id_PULLTYPE] = property;
+                    } else if (property == "PULLTYPE") {
+                        // The other order: PULLUP true first, then a PULLTYPE of another kind
+                        for (const char *legacy : {"PULLUP", "PULLDOWN", "KEEPER"}) {
+                            auto it = c->attrs.find(ctx->id(legacy));
+                            const bool legacy_is_on =
+                                    it != c->attrs.end() &&
+                                    boost::algorithm::to_upper_copy(it->second.as_string()) == "TRUE";
+                            if (legacy_is_on && boost::algorithm::to_upper_copy(pair.second) != legacy) {
+                                log_nonfatal_error("PULLTYPE %s contradicts %s true on cell '%s' (on line %d)\n",
+                                                   pair.second.c_str(), legacy, c->name.c_str(ctx), lineno);
+                                num_errors++;
+                            }
+                        }
+                    }
                 }
             }
         } else if (cmd == "create_clock") {

@@ -113,3 +113,36 @@ TEST_F(XilinxXdcTest, a_positive_clock_period_constrains_the_net)
     EXPECT_EQ(clk->clkconstr->high.minDelay(), 5000);
     EXPECT_EQ(clk->clkconstr->low.minDelay(), 5000);
 }
+
+// PULLUP true is Vivado's older spelling of PULLTYPE PULLUP: the bitstream writer reads only PULLTYPE,
+// and an Ethernet PHY's reset line was left floating
+TEST_F(XilinxXdcTest, pullup_true_is_pulltype_pullup)
+{
+    CellInfo *pad = ctx->createCell(ctx->id("eth_rst_n"), ctx->id("$nextpnr_iobuf"));
+    parse("set_property PULLUP true [get_ports eth_rst_n]\n");
+    ASSERT_TRUE(pad->attrs.count(ctx->id("PULLTYPE")));
+    EXPECT_EQ(pad->attrs.at(ctx->id("PULLTYPE")).as_string(), "PULLUP");
+}
+
+TEST_F(XilinxXdcTest, pulldown_and_keeper_true_set_their_pulltype)
+{
+    CellInfo *a = ctx->createCell(ctx->id("a"), ctx->id("$nextpnr_ibuf"));
+    CellInfo *b = ctx->createCell(ctx->id("b"), ctx->id("$nextpnr_ibuf"));
+    parse("set_property PULLDOWN TRUE [get_ports a]\nset_property -dict {KEEPER 1} [get_ports b]\n");
+    EXPECT_EQ(a->attrs.at(ctx->id("PULLTYPE")).as_string(), "PULLDOWN");
+    EXPECT_EQ(b->attrs.at(ctx->id("PULLTYPE")).as_string(), "KEEPER");
+}
+
+TEST_F(XilinxXdcTest, pullup_false_leaves_the_pin_without_a_pull)
+{
+    CellInfo *pad = ctx->createCell(ctx->id("a"), ctx->id("$nextpnr_ibuf"));
+    parse("set_property PULLUP false [get_ports a]\n");
+    EXPECT_FALSE(pad->attrs.count(ctx->id("PULLTYPE")));
+}
+
+TEST_F(XilinxXdcTest, pullup_true_and_another_pulltype_is_an_error)
+{
+    ctx->createCell(ctx->id("a"), ctx->id("$nextpnr_ibuf"));
+    EXPECT_THROW(parse("set_property PULLTYPE PULLDOWN [get_ports a]\nset_property PULLUP true [get_ports a]\n"),
+                 log_execution_error_exception);
+}

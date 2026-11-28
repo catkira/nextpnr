@@ -414,6 +414,19 @@ void XC7Packer::preplace_clocking()
                 did_something |= try_preplace(ci, id_I);
             else if (ci->type.in(id_MMCM_MMCM_TOP, id_PLL_PLL_TOP, id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV))
                 did_something |= try_preplace(ci, id_CLKIN1);
+            else if (ci->type == id_BUFR_BUFR) {
+                // An MMCM/PLL output reaches a BUFR over the regional clock lines of its own clock
+                // region only (HCLK_IOI IOCLK_PLL -> RCLK -> RCLK_BEFORE_DIV), as Vivado places them.
+                // Left to the placer, the BUFR landed in another region, and the router carried the
+                // clock there through an empty BUFR and a LUT into the fabric.
+                NetInfo *in = ci->getPort(id_I);
+                const bool driven_by_a_clock_generator =
+                        in != nullptr && in->driver.cell != nullptr &&
+                        in->driver.cell->type.in(id_MMCM_MMCM_TOP, id_PLL_PLL_TOP, id_PLLE2_ADV_PLLE2_ADV,
+                                                 id_MMCME2_ADV_MMCME2_ADV);
+                if (driven_by_a_clock_generator)
+                    did_something |= try_preplace(ci, id_I);
+            }
         }
     } while (did_something);
 }

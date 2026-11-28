@@ -618,6 +618,11 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
     } else if (pip_type == PIP_SITE_INTERNAL) {
         if (extra_data.bel_name == ID_TRIBUF)
             return true;
+        // Never route THROUGH a BUFR (its I -> O site pip). A placed BUFR's nets end at I and start
+        // at O, so they never need it; an empty one would carry the net only as a configured buffer
+        // whose CE nothing ties high, and the clock routed that way does not arrive.
+        if (extra_data.bel_name == ID_BUFR)
+            return true;
         auto site = BelSiteKey::unpack(extra_data.site_key);
         // Check site variant of PIP matches configured site variant of tile
         if (site.site >= 0 && site.site < int(tile_status[pip.tile].site_variant.size())) {

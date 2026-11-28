@@ -18,6 +18,7 @@
  */
 
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -779,4 +780,37 @@ TEST_F(XilinxPackTest, heap_legalises_ramb36_before_ramb18)
     CellInfo *r36 = ctx->createCell(ctx->id("r36"), id_RAMB36E1_RAMB36E1);
     CellInfo *r18 = ctx->createCell(ctx->id("r18"), id_RAMB18E1_RAMB18E1);
     EXPECT_GT(cfg.get_cell_legalisation_weight(ctx, r36), cfg.get_cell_legalisation_weight(ctx, r18));
+}
+
+// An MMCM output reaches a BUFR over the regional clock lines of its own clock region only.
+// Left to the placer, the BUFR landed in another region and the router carried the clock there
+// through an empty BUFR and a LUT.
+TEST_F(XilinxPackTest, bufr_driven_by_an_mmcm_shares_its_clock_region)
+{
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    CellInfo *mmcm = ctx->createCell(ctx->id("mmcm"), id_MMCME2_ADV_MMCME2_ADV);
+    mmcm->addOutput(ctx->id("CLKOUT2"));
+    CellInfo *bufr = ctx->createCell(ctx->id("bufr"), id_BUFR_BUFR);
+    bufr->addInput(id_I);
+    bufr->addOutput(id_O);
+    NetInfo *clk = ctx->createNet(ctx->id("clk_10"));
+    mmcm->connectPort(ctx->id("CLKOUT2"), clk);
+    bufr->connectPort(id_I, clk);
+
+    // the last MMCM site: whichever comes first in the bel list, a nearest-free BUFR elsewhere
+    // would be a different region
+    BelId mmcm_bel;
+    for (BelId bel : ctx->getBels())
+        if (ctx->getBelType(bel) == id_MMCME2_ADV_MMCME2_ADV)
+            mmcm_bel = bel;
+    ASSERT_NE(mmcm_bel, BelId());
+    ctx->bindBel(mmcm_bel, mmcm, STRENGTH_LOCKED);
+
+    p.preplace_clocking();
+
+    ASSERT_NE(bufr->bel, BelId());
+    // a clock region is 50 CLB rows; the MMCM's CMT and the region's HCLK_IOI are within half of it
+    const int dy = std::abs(ctx->getBelLocation(bufr->bel).y - ctx->getBelLocation(mmcm_bel).y);
+    EXPECT_LT(dy, 30) << ctx->nameOfBel(bufr->bel) << " for " << ctx->nameOfBel(mmcm_bel);
 }

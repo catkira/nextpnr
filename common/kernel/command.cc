@@ -426,6 +426,9 @@ po::options_description CommandHandler::getGeneralOptions()
     general.add_options()("router2-cong-mult", po::value<float>(),
                           "how much the present-congestion weight grows per router iteration "
                           "(default 2.0; smaller converges more slowly but stops large designs diverging)");
+    general.add_options()("router2-estimate-weight", po::value<float>(),
+                          "weight of the A* distance estimate in router2 (default 1.25; larger searches "
+                          "fewer wires per net, faster but less exact)");
     general.add_options()("router2-smooth-iters", po::value<int>(),
                           "post-routing congestion smoothing rounds (0 = off, the default)");
     general.add_options()("router2-smooth-weight", po::value<float>(),
@@ -614,6 +617,8 @@ void CommandHandler::setupContext(Context *ctx)
         ctx->settings[ctx->id("router2/bbBudgetMax")] = vm["router2-bb-budget-max"].as<int>();
     if (vm.count("router2-cong-mult"))
         ctx->settings[ctx->id("router2/currCongWeightMult")] = std::to_string(vm["router2-cong-mult"].as<float>());
+    if (vm.count("router2-estimate-weight"))
+        ctx->settings[ctx->id("router2/estimateWeight")] = std::to_string(vm["router2-estimate-weight"].as<float>());
     if (vm.count("router2-smooth-iters"))
         ctx->settings[ctx->id("router2/smoothIters")] = vm["router2-smooth-iters"].as<int>();
     if (vm.count("router2-smooth-weight"))

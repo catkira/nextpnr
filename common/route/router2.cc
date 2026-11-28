@@ -29,6 +29,7 @@
 #include "router2.h"
 
 #include <algorithm>
+#include <atomic>
 #include <boost/container/flat_map.hpp>
 #include <chrono>
 #include <deque>
@@ -1285,6 +1286,20 @@ struct Router2
                     const bool the_unbounded_search_was_needed = (res2 == ARC_SUCCESS);
                     if (the_unbounded_search_was_needed)
                         nd.bb_useless = true;
+                    if (the_unbounded_search_was_needed && ctx->verbose && unbounded_reports < 6) {
+                        ++unbounded_reports;
+                        log_info("        unbounded route of %s, box %d,%d..%d,%d, pips outside:\n", ctx->nameOf(net),
+                                 nd.bb.x0, nd.bb.y0, nd.bb.x1, nd.bb.y1);
+                        int shown = 0;
+                        for (auto &w : nd.wires) {
+                            PipId pip = w.second.first;
+                            if (pip == PipId() || hit_test_pip(nd.bb, ctx->getPipLocation(pip)))
+                                continue;
+                            Loc l = ctx->getPipLocation(pip);
+                            if (shown++ < 6)
+                                log_info("            %s at %d,%d\n", ctx->nameOfPip(pip), l.x, l.y);
+                        }
+                    }
                     // If this also fails, no choice but to give up
                     if (res2 != ARC_SUCCESS) {
                         if (ctx->debug) {
@@ -1654,52 +1669,7 @@ struct Router2
             out << u.first.c_str(ctx) << "," << u.second << std::endl;
     }
 
-    int mid_x = 0, mid_y = 0;
-
-    void partition_nets()
-    {
-        // Create a histogram of positions in X and Y positions
-        std::map<int, int> cxs, cys;
-        for (auto &n : nets) {
-            if (n.cx != -1)
-                ++cxs[n.cx];
-            if (n.cy != -1)
-                ++cys[n.cy];
-        }
-        // 4-way split for now
-        int accum_x = 0, accum_y = 0;
-        int halfway = int(nets.size()) / 2;
-        for (auto &p : cxs) {
-            if (accum_x < halfway && (accum_x + p.second) >= halfway)
-                mid_x = p.first;
-            accum_x += p.second;
-        }
-        for (auto &p : cys) {
-            if (accum_y < halfway && (accum_y + p.second) >= halfway)
-                mid_y = p.first;
-            accum_y += p.second;
-        }
-        if (ctx->verbose) {
-            log_info("    x splitpoint: %d\n", mid_x);
-            log_info("    y splitpoint: %d\n", mid_y);
-        }
-        std::vector<int> bins(5, 0);
-        for (auto &n : nets) {
-            if (n.bb.x0 < mid_x && n.bb.x1 < mid_x && n.bb.y0 < mid_y && n.bb.y1 < mid_y)
-                ++bins[0]; // TL
-            else if (n.bb.x0 >= mid_x && n.bb.x1 >= mid_x && n.bb.y0 < mid_y && n.bb.y1 < mid_y)
-                ++bins[1]; // TR
-            else if (n.bb.x0 < mid_x && n.bb.x1 < mid_x && n.bb.y0 >= mid_y && n.bb.y1 >= mid_y)
-                ++bins[2]; // BL
-            else if (n.bb.x0 >= mid_x && n.bb.x1 >= mid_x && n.bb.y0 >= mid_y && n.bb.y1 >= mid_y)
-                ++bins[3]; // BR
-            else
-                ++bins[4]; // cross-boundary
-        }
-        if (ctx->verbose)
-            for (int i = 0; i < 5; i++)
-                log_info("        bin %d N=%d\n", i, bins[i]);
-    }
+    int unbounded_reports = 0;
 
     void router_thread(ThreadContext &t, bool is_mt)
     {
@@ -1709,6 +1679,58 @@ struct Router2
                 t.failed_nets.push_back(n);
         }
     }
+
+    // Region boundaries splitting the net centres into `n` equal parts along one
+    // axis: n + 1 values, the first 0 and the last past the die. Quantiles of the
+    // same sorted centres nest, so the 4-way boundaries are among the 8-way ones.
+    std::vector<int> centre_quantiles(const std::vector<int> &sorted, int n)
+    {
+        std::vector<int> b{0};
+        for (int k = 1; k < n; k++) {
+            int v = sorted.empty() ? 0 : sorted.at(std::min(sorted.size() - 1, sorted.size() * k / n));
+            b.push_back(std::max(v, b.back() + 1));
+        }
+        b.push_back(std::numeric_limits<int>::max());
+        return b;
+    }
+
+    // As centre_quantiles, but offset by half a region: boundaries at the odd
+    // multiples of 1 / (2n), giving n + 1 regions, half-size at the edges. A net
+    // that straddles a boundary of the n-way split fits one of these.
+    std::vector<int> centre_quantiles_shifted(const std::vector<int> &sorted, int n)
+    {
+        std::vector<int> b{0};
+        for (int k = 0; k < n; k++) {
+            int v = sorted.empty() ? 0 : sorted.at(std::min(sorted.size() - 1, sorted.size() * (2 * k + 1) / (2 * n)));
+            b.push_back(std::max(v, b.back() + 1));
+        }
+        b.push_back(std::numeric_limits<int>::max());
+        return b;
+    }
+
+    struct RoutePhase
+    {
+        const char *name;
+        std::vector<int> xb, yb; // region boundaries, as from centre_quantiles
+        int regions() const { return int(xb.size() - 1) * int(yb.size() - 1); }
+        // The region holding the whole box, or -1
+        int region_of(const BoundingBox &bb) const
+        {
+            int rx = -1, ry = -1;
+            for (int i = 0; i + 1 < int(xb.size()); i++)
+                if (bb.x0 >= xb.at(i) && bb.x1 < xb.at(i + 1))
+                    rx = i;
+            for (int j = 0; j + 1 < int(yb.size()); j++)
+                if (bb.y0 >= yb.at(j) && bb.y1 < yb.at(j + 1))
+                    ry = j;
+            return (rx < 0 || ry < 0) ? -1 : ry * int(xb.size() - 1) + rx;
+        }
+        BoundingBox region_bb(int r) const
+        {
+            int rx = r % int(xb.size() - 1), ry = r / int(xb.size() - 1);
+            return BoundingBox(xb.at(rx), yb.at(ry), xb.at(rx + 1) - 1, yb.at(ry + 1) - 1);
+        }
+    };
 
     void do_route()
     {
@@ -1722,103 +1744,152 @@ struct Router2
             }
             return;
         }
-        const int Nq = 4, Nv = 2, Nh = 2;
-        const int N = Nq + Nv + Nh;
-        std::vector<ThreadContext> tcs(N + 1);
-        for (auto &th : tcs) {
-            th.rng.rngseed(ctx->rng64());
+        // Route in phases from small regions to large ones. A phase's regions are
+        // disjoint, so its nets route in parallel without sharing a wire; a net goes
+        // to the first phase with a region holding its bounding box. Long but thin
+        // nets -- the ones that cross the die's middle -- fit full-width or
+        // full-height bands, which run eight at a time rather than two; only what fits
+        // none is routed single-threaded. A net that fails inside its region needed a wire
+        // outside its own bounding box, which a larger region does not give it: it
+        // goes to the single-threaded pass, as does a net that already needed an
+        // unbounded search in an earlier iteration. The layout depends on the netlist
+        // and placement, not on the thread count, so the result does not either.
+        std::vector<int> cxs, cys;
+        for (auto &n : nets) {
+            if (n.cx != -1)
+                cxs.push_back(n.cx);
+            if (n.cy != -1)
+                cys.push_back(n.cy);
         }
-        int le_x = mid_x;
-        int rs_x = mid_x;
-        int le_y = mid_y;
-        int rs_y = mid_y;
-        // Set up thread bounding boxes
-        tcs.at(0).bb = BoundingBox(0, 0, mid_x, mid_y);
-        tcs.at(1).bb = BoundingBox(mid_x + 1, 0, std::numeric_limits<int>::max(), le_y);
-        tcs.at(2).bb = BoundingBox(0, mid_y + 1, mid_x, std::numeric_limits<int>::max());
-        tcs.at(3).bb =
-                BoundingBox(mid_x + 1, mid_y + 1, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
+        std::sort(cxs.begin(), cxs.end());
+        std::sort(cys.begin(), cys.end());
+        auto qx = [&](int n) { return centre_quantiles(cxs, n); };
+        auto qy = [&](int n) { return centre_quantiles(cys, n); };
+        auto sx = [&](int n) { return centre_quantiles_shifted(cxs, n); };
+        auto sy = [&](int n) { return centre_quantiles_shifted(cys, n); };
+        // Grids from fine to coarse, each followed by the same grid shifted by half a
+        // cell, which takes the small nets straddling its lines; then full-width and
+        // full-height bands for long thin nets.
+        const std::vector<RoutePhase> phases = {
+                {"grid 8x8", qx(8), qy(8)},   {"grid 8x8+", sx(8), sy(8)},  {"grid 4x4", qx(4), qy(4)},
+                {"grid 4x4+", sx(4), sy(4)},  {"grid 2x2", qx(2), qy(2)},   {"grid 2x2+", sx(2), sy(2)},
+                {"rows of 8", qx(1), qy(8)},  {"cols of 8", qx(8), qy(1)},  {"rows of 4", qx(1), qy(4)},
+                {"cols of 4", qx(4), qy(1)},  {"halves y", qx(1), qy(2)},   {"halves x", qx(2), qy(1)},
+        };
 
-        tcs.at(4).bb = BoundingBox(0, 0, std::numeric_limits<int>::max(), mid_y);
-        tcs.at(5).bb = BoundingBox(0, mid_y + 1, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
+        ThreadContext serial;
+        serial.rng.rngseed(ctx->rng64());
+        serial.bb = BoundingBox(0, 0, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
 
-        tcs.at(6).bb = BoundingBox(0, 0, mid_x, std::numeric_limits<int>::max());
-        tcs.at(7).bb = BoundingBox(mid_x + 1, 0, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
-
-        tcs.at(8).bb = BoundingBox(0, 0, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
-
+        std::vector<NetInfo *> pending, unbounded;
         for (auto n : route_queue) {
-            auto &nd = nets.at(n);
-            auto ni = nets_by_udata.at(n);
-            int bin = N;
-            // Quadrants
-            if (nd.bb.x0 < le_x && nd.bb.x1 < le_x && nd.bb.y0 < le_y && nd.bb.y1 < le_y)
-                bin = 0;
-            else if (nd.bb.x0 >= rs_x && nd.bb.x1 >= rs_x && nd.bb.y0 < le_y && nd.bb.y1 < le_y)
-                bin = 1;
-            else if (nd.bb.x0 < le_x && nd.bb.x1 < le_x && nd.bb.y0 >= rs_y && nd.bb.y1 >= rs_y)
-                bin = 2;
-            else if (nd.bb.x0 >= rs_x && nd.bb.x1 >= rs_x && nd.bb.y0 >= rs_y && nd.bb.y1 >= rs_y)
-                bin = 3;
-            // Vertical split
-            else if (nd.bb.y0 < le_y && nd.bb.y1 < le_y)
-                bin = Nq + 0;
-            else if (nd.bb.y0 >= rs_y && nd.bb.y1 >= rs_y)
-                bin = Nq + 1;
-            // Horizontal split
-            else if (nd.bb.x0 < le_x && nd.bb.x1 < le_x)
-                bin = Nq + Nv + 0;
-            else if (nd.bb.x0 >= rs_x && nd.bb.x1 >= rs_x)
-                bin = Nq + Nv + 1;
-            tcs.at(bin).route_nets.push_back(ni);
+            NetInfo *ni = nets_by_udata.at(n);
+            (nets.at(n).bb_useless ? unbounded : pending).push_back(ni);
         }
-        if (ctx->verbose)
-            log_info("%d/%d nets not multi-threadable\n", int(tcs.at(N).route_nets.size()), int(route_queue.size()));
+
+        const int workers = std::max(4, ctx->setting<int>("threads", 8));
+        for (auto &phase : phases) {
+            auto phase_start = std::chrono::high_resolution_clock::now();
+            std::vector<ThreadContext> tcs(phase.regions());
+            for (int r = 0; r < phase.regions(); r++) {
+                tcs.at(r).rng.rngseed(ctx->rng64());
+                tcs.at(r).bb = phase.region_bb(r);
+            }
+            std::vector<NetInfo *> later;
+            int assigned = 0;
+            double slowest_region = 0;
+            for (NetInfo *ni : pending) {
+                int r = phase.region_of(nets.at(ni->udata).bb);
+                if (r < 0) {
+                    later.push_back(ni);
+                } else {
+                    tcs.at(r).route_nets.push_back(ni);
+                    ++assigned;
+                }
+            }
+            if (assigned > 0) {
 #ifdef NPNR_DISABLE_THREADS
-        // Singlethreaded routing - quadrants
-        for (int i = 0; i < Nq; i++) {
-            router_thread(tcs.at(i), /*is_mt=*/false);
-        }
-        // Vertical splits
-        for (int i = Nq; i < Nq + Nv; i++) {
-            router_thread(tcs.at(i), /*is_mt=*/false);
-        }
-        // Horizontal splits
-        for (int i = Nq + Nv; i < Nq + Nv + Nh; i++) {
-            router_thread(tcs.at(i), /*is_mt=*/false);
-        }
+                for (auto &tc : tcs)
+                    router_thread(tc, /*is_mt=*/true);
 #else
-        // Multithreaded part of routing - quadrants
-        std::vector<boost::thread> threads;
-        for (int i = 0; i < Nq; i++) {
-            threads.emplace_back([this, &tcs, i]() { router_thread(tcs.at(i), /*is_mt=*/true); });
-        }
-        for (auto &t : threads)
-            t.join();
-        threads.clear();
-        // Vertical splits
-        for (int i = Nq; i < Nq + Nv; i++) {
-            threads.emplace_back([this, &tcs, i]() { router_thread(tcs.at(i), /*is_mt=*/true); });
-        }
-        for (auto &t : threads)
-            t.join();
-        threads.clear();
-        // Horizontal splits
-        for (int i = Nq + Nv; i < Nq + Nv + Nh; i++) {
-            threads.emplace_back([this, &tcs, i]() { router_thread(tcs.at(i), /*is_mt=*/true); });
-        }
-        for (auto &t : threads)
-            t.join();
-        threads.clear();
+                // Workers take whole regions, the biggest first
+                std::vector<int> order(tcs.size());
+                for (int r = 0; r < int(order.size()); r++)
+                    order.at(r) = r;
+                std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+                    return tcs.at(a).route_nets.size() > tcs.at(b).route_nets.size();
+                });
+                std::atomic<int> next{0};
+                std::vector<double> region_time(tcs.size(), 0);
+                std::vector<boost::thread> threads;
+                for (int w = 0; w < std::min(workers, int(tcs.size())); w++)
+                    threads.emplace_back([&]() {
+                        for (int k = next++; k < int(order.size()); k = next++) {
+                            auto region_start = std::chrono::high_resolution_clock::now();
+                            router_thread(tcs.at(order.at(k)), /*is_mt=*/true);
+                            region_time.at(order.at(k)) =
+                                    std::chrono::duration<double>(std::chrono::high_resolution_clock::now() -
+                                                                  region_start)
+                                            .count();
+                        }
+                    });
+                for (auto &t : threads)
+                    t.join();
+                slowest_region = *std::max_element(region_time.begin(), region_time.end());
 #endif
-        // Singlethreaded part of routing - nets that cross partitions
-        // or don't fit within bounding box
-        for (auto st_net : tcs.at(N).route_nets)
-            route_net(tcs.at(N), st_net, false);
-        // Failed nets
-        for (int i = 0; i < N; i++)
-            for (auto fail : tcs.at(i).failed_nets)
-                route_net(tcs.at(N), fail, false);
+            }
+            int failed = 0;
+            for (auto &tc : tcs)
+                for (NetInfo *ni : tc.failed_nets) {
+                    unbounded.push_back(ni);
+                    if (ctx->verbose && failed < 8) {
+                        auto &bb = nets.at(ni->udata).bb;
+                        log_info("            failed in its region: %s (%d users, box %d,%d..%d,%d)\n", ctx->nameOf(ni),
+                                 int(ni->users.entries()), bb.x0, bb.y0, bb.x1, bb.y1);
+                    }
+                    ++failed;
+                }
+            if (ctx->verbose)
+                log_info("        %-10s %2d regions: %6d nets, %4d failed, %.1fs (slowest region %.1fs)\n", phase.name,
+                         phase.regions(), assigned, failed,
+                         std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - phase_start)
+                                 .count(),
+                         slowest_region);
+            pending.swap(later);
+        }
+        // Singlethreaded part of routing - nets that fit no region, then those that
+        // need to leave their bounding box
+        auto serial_start = std::chrono::high_resolution_clock::now();
+        std::vector<std::pair<double, NetInfo *>> slowest;
+        for (NetInfo *ni : pending) {
+            auto net_start = std::chrono::high_resolution_clock::now();
+            route_net(serial, ni, false);
+            if (ctx->verbose)
+                slowest.emplace_back(
+                        std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - net_start).count(),
+                        ni);
+        }
+        if (ctx->verbose) {
+            log_info("        %-10s           %6d nets, %.1fs\n", "serial", int(pending.size()),
+                     std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - serial_start).count());
+            std::sort(slowest.begin(), slowest.end(),
+                      [](const std::pair<double, NetInfo *> &a, const std::pair<double, NetInfo *> &b) {
+                          return a.first > b.first;
+                      });
+            double top = 0;
+            for (int k = 0; k < std::min(int(slowest.size()), 100); k++)
+                top += slowest.at(k).first;
+            log_info("            slowest 100 serial nets: %.1fs\n", top);
+            for (int k = 0; k < std::min(int(slowest.size()), 8); k++)
+                log_info("            %.2fs %s (%d users)\n", slowest.at(k).first, ctx->nameOf(slowest.at(k).second),
+                         int(slowest.at(k).second->users.entries()));
+        }
+        serial_start = std::chrono::high_resolution_clock::now();
+        for (NetInfo *ni : unbounded)
+            route_net(serial, ni, false);
+        if (ctx->verbose)
+            log_info("        %-10s           %6d nets, %.1fs\n", "unbounded", int(unbounded.size()),
+                     std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - serial_start).count());
     }
 
     delay_t get_route_delay(int net, store_index<PortRef> usr_idx, int phys_idx)
@@ -2317,7 +2388,6 @@ struct Router2
         setup_nets();
         setup_wires();
         find_all_reserved_wires();
-        partition_nets();
         curr_cong_weight = cfg.init_curr_cong_weight;
         hist_cong_weight = cfg.hist_cong_weight;
         ThreadContext st;

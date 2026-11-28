@@ -677,6 +677,29 @@ void XilinxPacker::pack_lutffs()
                 ci->constr_z = (BEL_FF - BEL_6LUT);
                 ++pairs;
             }
+        } else if (d->driver.cell->type == id_SLICE_LUTX && d->driver.port == id_O5 &&
+                   d->driver.cell->cluster != ClusterId()) {
+            // The 5LUT half of a LUT pair: its O5 reaches the 5FF of the same letter directly
+            CellInfo *lut = d->driver.cell;
+            if (d->users.entries() != 1)
+                continue;
+            if (!can_add_ff_to_cluster(lut, ci))
+                continue;
+            CellInfo *base = ctx->cells.at(lut->cluster).get();
+            const int z = lut->constr_z + (BEL_FF2 - BEL_5LUT);
+            bool slot_taken = false;
+            for (auto child : base->constr_children)
+                slot_taken |= child->constr_x == lut->constr_x && child->constr_y == lut->constr_y &&
+                              child->constr_abs_z == lut->constr_abs_z && child->constr_z == z;
+            if (slot_taken)
+                continue;
+            base->constr_children.push_back(ci);
+            ci->cluster = lut->cluster;
+            ci->constr_x = lut->constr_x;
+            ci->constr_y = lut->constr_y;
+            ci->constr_abs_z = lut->constr_abs_z;
+            ci->constr_z = z;
+            ++pairs;
         } else if (d->driver.cell->type == id_CARRY4) {
             CellInfo *carry = d->driver.cell;
             if (carry->cluster != ClusterId() || !carry->constr_children.empty()) {
